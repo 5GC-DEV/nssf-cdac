@@ -16,10 +16,10 @@ import (
 	"math/rand"
 	"net/http"
 
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/utils"
 	"github.com/omec-project/nssf/logger"
-	"github.com/omec-project/nssf/plugin"
 	"github.com/omec-project/nssf/util"
-	"github.com/omec-project/openapi/models"
 )
 
 func selectNsiInformation(nsiInformationList []models.NsiInformation) models.NsiInformation {
@@ -33,109 +33,84 @@ func selectNsiInformation(nsiInformationList []models.NsiInformation) models.Nsi
 
 // Network slice selection for PDU session
 // The function is executed when the IE, `slice-info-for-pdu-session`, is provided in query parameters
-func nsselectionForPduSession(param plugin.NsselectionQueryParameter,
+func nsselectionForPduSession(param NsselectionQueryParameter,
 	authorizedNetworkSliceInfo *models.AuthorizedNetworkSliceInfo,
 	problemDetails *models.ProblemDetails,
 ) int {
-	var status int
 	if param.HomePlmnId != nil {
 		// Check whether UE's Home PLMN is supported when UE is a roamer
 		if !util.CheckSupportedHplmn(*param.HomePlmnId) {
-			authorizedNetworkSliceInfo.RejectedNssaiInPlmn = append(authorizedNetworkSliceInfo.RejectedNssaiInPlmn, *param.SliceInfoRequestForPduSession.SNssai)
-
-			*problemDetails = models.ProblemDetails{
-				Title:  util.UNSUPPORTED_RESOURCE,
-				Status: http.StatusForbidden,
-				Detail: "Home PLMN is not supported",
-				Cause:  "NOT_AUTHORIZED",
-			}
-			status = http.StatusForbidden
-			return status
+			rejectedNssaiInPlmn := append(authorizedNetworkSliceInfo.GetRejectedNssaiInPlmn(), param.SliceInfoRequestForPduSession.GetSNssai())
+			authorizedNetworkSliceInfo.SetRejectedNssaiInPlmn(rejectedNssaiInPlmn)
+			*problemDetails = *utils.ProblemDetails(
+				util.UNSUPPORTED_RESOURCE,
+				http.StatusForbidden,
+				"Home PLMN is not supported",
+			)
+			problemDetails.SetCause(utils.CauseSnssaiNotSupported)
+			return http.StatusForbidden
 		}
 	}
 
 	if param.Tai != nil {
 		// Check whether UE's current TA is supported when UE provides TAI
 		if !util.CheckSupportedTa(*param.Tai) {
-			authorizedNetworkSliceInfo.RejectedNssaiInTa = append(authorizedNetworkSliceInfo.RejectedNssaiInTa, *param.SliceInfoRequestForPduSession.SNssai)
-
-			status = http.StatusOK
-			return status
+			rejectedNssaiInTa := append(authorizedNetworkSliceInfo.GetRejectedNssaiInTa(), param.SliceInfoRequestForPduSession.GetSNssai())
+			authorizedNetworkSliceInfo.SetRejectedNssaiInTa(rejectedNssaiInTa)
+			return http.StatusOK
 		}
 	}
 
 	if param.Tai != nil {
 		logger.Nsselection.Infof("[nsselectionForPduSession] TAI provided- for slice")
 		if !util.CheckSupportedSnssaiInPlmn(
-			*param.SliceInfoRequestForPduSession.SNssai,
-			*param.Tai.PlmnId) {
+			param.SliceInfoRequestForPduSession.SNssai,
+			param.Tai.PlmnId) {
 			logger.Nsselection.Infof("[nsselectionForPduSession] S-NSSAI not supported in PLMN")
-			*problemDetails = models.ProblemDetails{
-				Title:  util.UNSUPPORTED_RESOURCE,
-				Status: http.StatusForbidden,
-				Detail: "S-NSSAI in Requested NSSAI is not supported in PLMN",
-				Cause:  "SNSSAI_NOT_SUPPORTED",
-			}
-			status = http.StatusForbidden
-			return status
+			*problemDetails = *utils.ProblemDetails(
+				util.UNSUPPORTED_RESOURCE,
+				http.StatusForbidden,
+				"S-NSSAI in Requested NSSAI is not supported in PLMN",
+			)
+			problemDetails.SetCause(utils.CauseSnssaiNotSupported)
+			return http.StatusForbidden
 		}
 	}
 
 	if param.HomePlmnId != nil {
-		if param.SliceInfoRequestForPduSession.RoamingIndication == models.RoamingIndication_NON_ROAMING {
+		if param.SliceInfoRequestForPduSession.GetRoamingIndication() == models.ROAMINGINDICATION_NON_ROAMING {
 			problemDetail := "`home-plmn-id` is provided, which contradicts `roamingIndication`:'NON_ROAMING'"
-			*problemDetails = models.ProblemDetails{
-				Title:  util.INVALID_REQUEST,
-				Status: http.StatusBadRequest,
-				Detail: problemDetail,
-				InvalidParams: []models.InvalidParam{
-					{
-						Param:  "home-plmn-id",
-						Reason: problemDetail,
-					},
-				},
-			}
-
-			status = http.StatusBadRequest
-			return status
+			invalidParam := models.NewInvalidParam("home-plmn-id")
+			invalidParam.SetReason(problemDetail)
+			invalidParams := []models.InvalidParam{*invalidParam}
+			*problemDetails = *utils.ProblemDetailsWithInvalidParams(util.INVALID_REQUEST, http.StatusBadRequest, problemDetail, invalidParams)
+			return http.StatusBadRequest
 		}
 	} else {
-		if param.SliceInfoRequestForPduSession.RoamingIndication != models.RoamingIndication_NON_ROAMING {
+		if param.SliceInfoRequestForPduSession.GetRoamingIndication() != models.ROAMINGINDICATION_NON_ROAMING {
 			problemDetail := fmt.Sprintf("`home-plmn-id` is not provided, which contradicts `roamingIndication`:'%s'",
-				string(param.SliceInfoRequestForPduSession.RoamingIndication))
-			*problemDetails = models.ProblemDetails{
-				Title:  util.INVALID_REQUEST,
-				Status: http.StatusBadRequest,
-				Detail: problemDetail,
-				InvalidParams: []models.InvalidParam{
-					{
-						Param:  "home-plmn-id",
-						Reason: problemDetail,
-					},
-				},
-			}
-
-			status = http.StatusBadRequest
-			return status
+				string(param.SliceInfoRequestForPduSession.GetRoamingIndication()))
+			invalidParam := models.NewInvalidParam("home-plmn-id")
+			invalidParam.SetReason(problemDetail)
+			invalidParams := []models.InvalidParam{*invalidParam}
+			*problemDetails = *utils.ProblemDetailsWithInvalidParams(util.INVALID_REQUEST, http.StatusBadRequest, problemDetail, invalidParams)
+			return http.StatusBadRequest
 		}
 	}
 
-	if param.Tai != nil && !util.CheckSupportedSnssaiInTa(*param.SliceInfoRequestForPduSession.SNssai, *param.Tai) {
+	if param.Tai != nil && !util.CheckSupportedSnssaiInTa(param.SliceInfoRequestForPduSession.GetSNssai(), *param.Tai) {
 		// Requested S-NSSAI does not supported in UE's current TA
 		// Add it to Rejected NSSAI in TA
-		authorizedNetworkSliceInfo.RejectedNssaiInTa = append(authorizedNetworkSliceInfo.RejectedNssaiInTa, *param.SliceInfoRequestForPduSession.SNssai)
-		status = http.StatusOK
-		return status
+		rejectedNssaiInTa := append(authorizedNetworkSliceInfo.GetRejectedNssaiInTa(), param.SliceInfoRequestForPduSession.GetSNssai())
+		authorizedNetworkSliceInfo.SetRejectedNssaiInTa(rejectedNssaiInTa)
+		return http.StatusOK
 	}
 
-	nsiInformationList := util.GetNsiInformationListFromConfig(*param.SliceInfoRequestForPduSession.SNssai)
+	nsiInformationList := util.GetNsiInformationListFromConfig(param.SliceInfoRequestForPduSession.GetSNssai())
 
-	if nsiInformationList == nil {
-		*authorizedNetworkSliceInfo = models.AuthorizedNetworkSliceInfo{}
-	} else {
+	if nsiInformationList != nil {
 		nsiInformation := selectNsiInformation(nsiInformationList)
-		authorizedNetworkSliceInfo.NsiInformation = new(models.NsiInformation)
-		*authorizedNetworkSliceInfo.NsiInformation = nsiInformation
+		authorizedNetworkSliceInfo.SetNsiInformation(nsiInformation)
 	}
 
 	return http.StatusOK

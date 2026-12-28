@@ -17,9 +17,10 @@ package producer
 import (
 	"net/http"
 
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/utils"
+	"github.com/5GC-DEV/util-cdac/httpwrapper"
 	"github.com/omec-project/nssf/logger"
-	"github.com/omec-project/openapi/models"
-	"github.com/omec-project/util/httpwrapper"
 )
 
 // HandleNSSAIAvailabilityPost - Creates subscriptions for notification about updates to NSSAI availability information
@@ -35,12 +36,10 @@ func HandleNSSAIAvailabilityPost(request *httpwrapper.Request) *httpwrapper.Resp
 	if response != nil {
 		// TODO: Based on TS 29.531 5.3.2.3.1, add location header
 		return httpwrapper.NewResponse(http.StatusCreated, nil, response)
-	} else if problemDetails != nil {
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
 	}
-	problemDetails = &models.ProblemDetails{
-		Status: http.StatusForbidden,
-		Cause:  "UNSPECIFIED",
+	if problemDetails != nil {
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	}
+	problemDetails = utils.ProblemDetailsUnspecified()
 	return httpwrapper.NewResponse(http.StatusForbidden, nil, problemDetails)
 }

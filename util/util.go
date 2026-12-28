@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2025 Canonical Ltd
 // Copyright 2019 free5GC.org
 //
 // SPDX-License-Identifier: Apache-2.0
@@ -16,56 +17,37 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	"github.com/omec-project/nssf/factory"
 	"github.com/omec-project/nssf/logger"
-	"github.com/omec-project/openapi/models"
 )
 
 // Title in Problem Details for NSSF HTTP APIs
 const (
 	INVALID_REQUEST       = "Invalid request message framing"
-	MALFORMED_REQUEST     = "Malformed request syntax"
 	UNAUTHORIZED_CONSUMER = "Unauthorized NF service consumer"
 	UNSUPPORTED_RESOURCE  = "Unsupported request resources"
+	MALFORMED_REQUEST     = "Malformed request syntax"
 )
-
-// Check if a slice contains an element
-func Contain(target interface{}, slice interface{}) bool {
-	arr := reflect.ValueOf(slice)
-	if arr.Kind() == reflect.Slice {
-		for i := 0; i < arr.Len(); i++ {
-			if reflect.DeepEqual(arr.Index(i).Interface(), target) {
-				return true
-			}
-		}
-	}
-	return false
-}
 
 // Check whether UE's Home PLMN is configured/supported
 func CheckSupportedHplmn(homePlmnId models.PlmnId) bool {
 	factory.ConfigLock.RLock()
 	defer factory.ConfigLock.RUnlock()
 
-	// 1. Check Mapping List (Existing logic)
+	// 1. Check Mapping List
 	for _, mappingFromPlmn := range factory.NssfConfig.Configuration.MappingListFromPlmn {
-		if *mappingFromPlmn.HomePlmnId == homePlmnId {
+		if mappingFromPlmn.HomePlmnId != nil &&
+			*mappingFromPlmn.HomePlmnId == homePlmnId {
 			return true
 		}
 	}
 
 	// 2. Check Supported S-NSSAIs in PLMN List
-	// This covers the case where Slices are added dynamically (e.g. via GRPC)
-	// but no specific mapping or whitelist entry was created.
-	for _, supportedNssaiInPlmn := range factory.NssfConfig.Configuration.SupportedNssaiInPlmnList {
-		if *supportedNssaiInPlmn.PlmnId == homePlmnId {
-			return true
-		}
-	}
-
-	// 3. Check Explicit Supported PLMN List (Whitelist)
-	for _, supportedPlmn := range factory.NssfConfig.Configuration.SupportedPlmnList {
-		if supportedPlmn.Mcc == homePlmnId.Mcc && supportedPlmn.Mnc == homePlmnId.Mnc {
+	for plmnId, snssaiMap := range factory.NssfConfig.Configuration.SupportedNssaiInPlmnList {
+		if plmnId.Mcc == homePlmnId.Mcc &&
+			plmnId.Mnc == homePlmnId.Mnc &&
+			len(snssaiMap) > 0 {
 			return true
 		}
 	}
@@ -78,37 +60,44 @@ func CheckSupportedHplmn(homePlmnId models.PlmnId) bool {
 func CheckSupportedTa(tai models.Tai) bool {
 	factory.ConfigLock.RLock()
 	defer factory.ConfigLock.RUnlock()
+
 	// 1. Check Global TaList (Primary Check)
 	for _, taConfig := range factory.NssfConfig.Configuration.TaList {
 		if taConfig.Tai != nil && compareTai(*taConfig.Tai, tai) {
 			return true
 		}
 	}
+
 	// 2. Check AMF List (Secondary Check)
 	for _, amfConfig := range factory.NssfConfig.Configuration.AmfList {
 		for _, supportedData := range amfConfig.SupportedNssaiAvailabilityData {
-			if supportedData.Tai != nil && compareTai(*supportedData.Tai, tai) {
+			if compareTai(supportedData.Tai, tai) {
 				return true
+			}
+
+			// Also check TaiList
+			for _, configuredTai := range supportedData.TaiList {
+				if compareTai(configuredTai, tai) {
+					return true
+				}
 			}
 		}
 	}
+
 	// 3. PLMN Fallback
-	// If the exact TA is not explicitly listed (common in dynamic GRPC updates),
-	// but the PLMN is supported and has Slices configured, we allow it.
-	for _, supportedNssaiInPlmn := range factory.NssfConfig.Configuration.SupportedNssaiInPlmnList {
-		if supportedNssaiInPlmn.PlmnId != nil &&
-			supportedNssaiInPlmn.PlmnId.Mcc == tai.PlmnId.Mcc &&
-			supportedNssaiInPlmn.PlmnId.Mnc == tai.PlmnId.Mnc {
-			// Optional: Only log this in debug mode to avoid noise
-			// logger.Util.Infof("TA %v allowed based on Supported PLMN fallback", tai)
+	for plmnId := range factory.NssfConfig.Configuration.SupportedNssaiInPlmnList {
+		if plmnId.Mcc == tai.PlmnId.Mcc &&
+			plmnId.Mnc == tai.PlmnId.Mnc {
 			return true
 		}
 	}
 
+	// 4. TA not found
 	e, err := json.Marshal(tai)
 	if err != nil {
 		logger.Util.Errorf("marshal error in CheckSupportedTa: %+v", err)
 	}
+
 	logger.Util.Warnf("no TA %s in NSSF configuration", e)
 	return false
 }
@@ -135,57 +124,45 @@ func compareTai(configTai, reqTai models.Tai) bool {
 
 // Check whether the given S-NSSAI is supported or not in PLMN
 func CheckSupportedSnssaiInPlmn(snssai models.Snssai, plmnId models.PlmnId) bool {
-	logger.Util.Infof("CheckSupportedSnssaiInPlmn: Start - SNSSAI: %+v, PLMN: %+v", snssai, plmnId)
+	logger.Util.Debugf("CheckSupportedSnssaiInPlmn: Start - SNSSAI: %+v, PLMN: %+v", snssai, plmnId)
 	factory.ConfigLock.RLock()
 	defer factory.ConfigLock.RUnlock()
 	if CheckStandardSnssai(snssai) {
-		logger.Util.Infof("CheckSupportedSnssaiInPlmn: SNSSAI %+v is standard SNSSAI", snssai)
-		// return true
-		for _, supportedNssaiInPlmn := range factory.NssfConfig.Configuration.SupportedNssaiInPlmnList {
-			if *supportedNssaiInPlmn.PlmnId == plmnId {
-				for _, supportedSnssai := range supportedNssaiInPlmn.SupportedSnssaiList {
-					if snssai.Sst == supportedSnssai.Sst {
-						return true
-					}
-				}
-				return false
-			}
-		}
+		return true
 	}
-	logger.Util.Warnf("No supported S-NSSAI list found for PLMNID %+v in NSSF configuration", plmnId)
-	return false
+
+	supportedSnssaiList, found := factory.NssfConfig.Configuration.SupportedNssaiInPlmnList[plmnId]
+	if !found {
+		logger.Util.Warnf("no supported S-NSSAI list of PLMNID %+v in NSSF configuration", plmnId)
+		return false
+	}
+	_, found = supportedSnssaiList[factory.SnssaiToKey(snssai)]
+	return found
 }
 
 // Check whether S-NSSAIs in NSSAI are supported or not in PLMN
 func CheckSupportedNssaiInPlmn(nssai []models.Snssai, plmnId models.PlmnId) bool {
 	factory.ConfigLock.RLock()
 	defer factory.ConfigLock.RUnlock()
-	for _, supportedNssaiInPlmn := range factory.NssfConfig.Configuration.SupportedNssaiInPlmnList {
-		if *supportedNssaiInPlmn.PlmnId == plmnId {
-			for _, snssai := range nssai {
-				// Standard S-NSSAIs are supposed to be supported
-				// If not, disable following check and be sure to add supported standard S-NSSAI(s) in configuration
-				if CheckStandardSnssai(snssai) {
-					continue
-				}
 
-				hitSupportedNssai := false
-				for _, supportedSnssai := range supportedNssaiInPlmn.SupportedSnssaiList {
-					if snssai == supportedSnssai {
-						hitSupportedNssai = true
-						break
-					}
-				}
+	supportedSnssaiList, found := factory.NssfConfig.Configuration.SupportedNssaiInPlmnList[plmnId]
+	if !found {
+		logger.Util.Warnf("no supported S-NSSAI list of PLMNID %+v in NSSF configuration", plmnId)
+		return false
+	}
 
-				if !hitSupportedNssai {
-					return false
-				}
-			}
-			return true
+	for _, snssai := range nssai {
+		// Standard S-NSSAIs are supposed to be supported
+		// If not, disable following check and be sure to add supported standard S-NSSAI(s) in configuration
+		if CheckStandardSnssai(snssai) {
+			continue
+		}
+		_, found = supportedSnssaiList[factory.SnssaiToKey(snssai)]
+		if !found {
+			return false
 		}
 	}
-	logger.Util.Warnf("no supported S-NSSAI list of PLMNID %+v in NSSF configuration", plmnId)
-	return false
+	return true
 }
 
 // Check whether S-NSSAI is supported or not at UE's current TA
@@ -193,193 +170,82 @@ func CheckSupportedSnssaiInTa(snssai models.Snssai, tai models.Tai) bool {
 	factory.ConfigLock.RLock()
 	defer factory.ConfigLock.RUnlock()
 
-	logger.Util.Debugf("Input NSSAI: SST=%d SD=%s", snssai.Sst, snssai.Sd)
+	targetSnssaiKey := factory.SnssaiToKey(snssai)
 
-	if tai.PlmnId != nil {
-		logger.Util.Debugf("Input TAI: MCC=%s MNC=%s TAC=%s",
-			tai.PlmnId.Mcc, tai.PlmnId.Mnc, tai.Tac)
-	} else {
-		logger.Util.Warnf("TAI PLMN is nil")
-	}
-
-	// =========================
 	// 1. Check Global TaList
-	// =========================
-	logger.Util.Debugf("Checking Global TaList...")
-
-	for i, taConfig := range factory.NssfConfig.Configuration.TaList {
-		if taConfig.Tai == nil {
-			logger.Util.Warnf("TaList[%d]: TAI is nil", i)
-			continue
-		}
-
-		if compareTai(*taConfig.Tai, tai) {
-			logger.Util.Debugf("TaList[%d]: TAI MATCH FOUND", i)
-
-			for j, supportedSnssai := range taConfig.SupportedSnssaiList {
-				logger.Util.Debugf("TaList[%d]: Checking Supported NSSAI[%d]: SST=%d SD=%s",
-					i, j, supportedSnssai.Sst, supportedSnssai.Sd)
-
-				if supportedSnssai == snssai || supportedSnssai.Sst == snssai.Sst {
-					logger.Util.Debugf("TaList[%d]: NSSAI MATCH FOUND → RETURN TRUE", i)
+	for _, taConfig := range factory.NssfConfig.Configuration.TaList {
+		if taConfig.Tai != nil && compareTai(*taConfig.Tai, tai) {
+			for _, supportedSnssai := range taConfig.SupportedSnssaiList {
+				if factory.SnssaiToKey(supportedSnssai) == targetSnssaiKey {
 					return true
 				}
 			}
-
-			logger.Util.Warnf("TaList[%d]: TAI matched but NSSAI NOT FOUND → RETURN FALSE", i)
-			return false
 		}
 	}
 
-	// =========================
-	// 2. Check AMF List
-	// =========================
-	logger.Util.Debugf("Checking AMF SupportedNssaiAvailabilityData...")
-
-	for i, amfConfig := range factory.NssfConfig.Configuration.AmfList {
-		logger.Util.Debugf("AMF[%d]: NfId=%s", i, amfConfig.NfId)
-		for j, supportedData := range amfConfig.SupportedNssaiAvailabilityData {
-			if supportedData.Tai == nil {
-				logger.Util.Warnf("AMF[%d] Data[%d]: TAI is nil", i, j)
-				continue
-			}
-			if compareTai(*supportedData.Tai, tai) {
-				logger.Util.Debugf("AMF[%d] Data[%d]: TAI MATCH FOUND", i, j)
-
-				for k, supportedSnssai := range supportedData.SupportedSnssaiList {
-					logger.Util.Debugf("AMF[%d] Data[%d]: Checking NSSAI[%d]: SST=%d SD=%s",
-						i, j, k, supportedSnssai.Sst, supportedSnssai.Sd)
-
-					if supportedSnssai == snssai {
-						logger.Util.Debugf("AMF[%d] Data[%d]: NSSAI MATCH FOUND → RETURN TRUE", i, j)
+	// 2. Check AMF List (Fallback for Dynamic/GRPC Config)
+	for _, amfConfig := range factory.NssfConfig.Configuration.AmfList {
+		for _, supportedData := range amfConfig.SupportedNssaiAvailabilityData {
+			if compareTai(supportedData.Tai, tai) {
+				for _, supportedSnssai := range supportedData.SupportedSnssaiList {
+					if factory.SnssaiToKey(supportedSnssai) == targetSnssaiKey {
 						return true
 					}
 				}
-				logger.Util.Warnf("AMF[%d] Data[%d]: TAI matched but NSSAI NOT FOUND", i, j)
+			}
+
+			// Check TaiList
+			for _, configuredTai := range supportedData.TaiList {
+				if compareTai(configuredTai, tai) {
+					for _, supportedSnssai := range supportedData.SupportedSnssaiList {
+						if factory.SnssaiToKey(supportedSnssai) == targetSnssaiKey {
+							return true
+						}
+					}
+				}
 			}
 		}
 	}
 
-	// =========================
-	// 3. Standard NSSAI Fallback
-	// =========================
-
+	// 3. Standard S-NSSAI Fallback
 	if CheckStandardSnssai(snssai) {
-		logger.Util.Debugf("NSSAI is STANDARD (SST=%d, SD empty)", snssai.Sst)
-
-		if tai.PlmnId != nil {
-			plmnSupported := CheckSupportedSnssaiInPlmn(snssai, *tai.PlmnId)
-			logger.Util.Debugf("PLMN support check result: %v", plmnSupported)
-
-			if plmnSupported {
-				logger.Util.Debugf("Standard NSSAI allowed via PLMN → RETURN TRUE")
-				return true
-			}
-		} else {
-			logger.Util.Warnf("Cannot check PLMN support → PLMN is nil")
+		if CheckSupportedSnssaiInPlmn(snssai, tai.PlmnId) {
+			return true
 		}
-	} else {
-		logger.Util.Debugf("NSSAI is NON-STANDARD → skipping fallback")
 	}
 
-	logger.Util.Warnf("No condition matched → RETURN FALSE")
 	return false
 }
 
 // Check whether S-NSSAI is in SupportedNssaiAvailabilityData under the given TAI
-func CheckSupportedNssaiAvailabilityData(snssai models.Snssai, tai models.Tai, s []models.SupportedNssaiAvailabilityData) bool {
-	for i, data := range s {
-		if data.Tai == nil {
-			logger.Util.Warnf("Entry[%d]: Configured TAI is nil", i)
-			continue
-		}
-
-		// Log CONFIGURED TAI (from NSSF config)
-		if data.Tai.PlmnId != nil {
-			logger.Util.Debugf("Entry[%d]: Configured TAI -> MCC=%s MNC=%s TAC=%s",
-				i,
-				data.Tai.PlmnId.Mcc,
-				data.Tai.PlmnId.Mnc,
-				data.Tai.Tac,
-			)
-		} else {
-			logger.Util.Warnf("Entry[%d]: Configured TAI PLMN is nil", i)
-		}
-
-		// Log REQUESTED TAI (incoming from AMF)
-		if tai.PlmnId != nil {
-			logger.Util.Debugf("Entry[%d]: Requested TAI -> MCC=%s MNC=%s TAC=%s",
-				i,
-				tai.PlmnId.Mcc,
-				tai.PlmnId.Mnc,
-				tai.Tac,
-			)
-		} else {
-			logger.Util.Warnf("Entry[%d]: Requested TAI PLMN is nil", i)
-		}
-
-		// Replace DeepEqual with manual comparison
-		taiMatch := false
-
-		if data.Tai.PlmnId != nil && tai.PlmnId != nil {
-			if data.Tai.PlmnId.Mcc == tai.PlmnId.Mcc &&
-				data.Tai.PlmnId.Mnc == tai.PlmnId.Mnc &&
-				data.Tai.Tac == tai.Tac {
-				taiMatch = true
-			}
-		}
-
-		logger.Util.Debugf("Entry[%d]: TAI Match Result = %v", i, taiMatch)
-
-		if !taiMatch {
-			logger.Util.Warnf("Entry[%d]: TAI mismatch → Skipping NSSAI check", i)
-			continue
-		}
-
-		// Check NSSAI
-		nssaiMatch := CheckSnssaiInNssai(snssai, data.SupportedSnssaiList)
-
-		logger.Util.Debugf("Entry[%d]: NSSAI Match = %v", i, nssaiMatch)
-
-		if nssaiMatch {
-			logger.Util.Debugf("Entry[%d]: MATCH FOUND (TAI + NSSAI)", i)
+func CheckSupportedNssaiAvailabilityData(
+	snssai models.Snssai, tai models.Tai, s []models.SupportedNssaiAvailabilityData,
+) bool {
+	for _, supportedNssaiAvailabilityData := range s {
+		if reflect.DeepEqual(supportedNssaiAvailabilityData.Tai, tai) &&
+			CheckSnssaiInNssai(snssai, supportedNssaiAvailabilityData.SupportedSnssaiList) {
 			return true
 		}
 	}
-	logger.Util.Warnf("No matching TAI + NSSAI found")
 	return false
 }
 
 // Check whether S-NSSAI is supported or not by the AMF at UE's current TA
 func CheckSupportedSnssaiInAmfTa(snssai models.Snssai, nfId string, tai models.Tai) bool {
-	logger.Util.Debugf("Input NF ID: %s", nfId)
-	logger.Util.Debugf("Input SNSSAI: SST=%d SD=%s", snssai.Sst, snssai.Sd)
-	if tai.PlmnId != nil {
-		logger.Util.Debugf("Input TAI: MCC=%s MNC=%s TAC=%d", tai.PlmnId.Mcc, tai.PlmnId.Mnc, tai.Tac)
-	} else {
-		logger.Util.Warnf("TAI PLMN is nil")
-	}
-	logger.Util.Debugf("Configured AMF count: %d", len(factory.NssfConfig.Configuration.AmfList))
-	for i, amfConfig := range factory.NssfConfig.Configuration.AmfList {
-		logger.Util.Debugf("Checking AMF[%d]: NfId=%s", i, amfConfig.NfId)
+	// Uncomment following lines if supported S-NSSAI lists of AMF Sets are independent of those of AMFs
+	// for _, amfSetConfig := range factory.NssfConfig.Configuration.AmfSetList {
+	//     if amfSetConfig.AmfList != nil && len(amfSetConfig.AmfList) != 0 && Contain(nfId, amfSetConfig.AmfList) {
+	//         return checkSupportedNssaiAvailabilityData(snssai, tai, amfSetConfig.SupportedNssaiAvailabilityData)
+	//     }
+	// }
+
+	for _, amfConfig := range factory.NssfConfig.Configuration.AmfList {
 		if amfConfig.NfId == nfId {
-			logger.Util.Debugf("Match found for NF ID: %s", nfId)
-			if amfConfig.SupportedNssaiAvailabilityData == nil {
-				logger.Util.Warnf("SupportedNssaiAvailabilityData is nil for AMF %s", nfId)
-			} else {
-				logger.Util.Debugf("SupportedNssaiAvailabilityData entries: %d",
-					len(amfConfig.SupportedNssaiAvailabilityData))
-			}
-			result := CheckSupportedNssaiAvailabilityData(
-				snssai,
-				tai,
-				amfConfig.SupportedNssaiAvailabilityData,
-			)
-			logger.Util.Debugf("Result from CheckSupportedNssaiAvailabilityData: %v", result)
-			return result
+			return CheckSupportedNssaiAvailabilityData(snssai, tai, amfConfig.SupportedNssaiAvailabilityData)
 		}
 	}
-	logger.Util.Warnf("No AMF found for NF ID: %s in NSSF configuration", nfId)
+
+	logger.Util.Warnf("no AMF %s in NSSF configuration", nfId)
 	return false
 }
 
@@ -387,7 +253,7 @@ func CheckSupportedSnssaiInAmfTa(snssai models.Snssai, nfId string, tai models.T
 func CheckAllowedNssaiInAmfTa(allowedNssaiList []models.AllowedNssai, nfId string, tai models.Tai) bool {
 	for _, allowedNssai := range allowedNssaiList {
 		for _, allowedSnssai := range allowedNssai.AllowedSnssaiList {
-			if CheckSupportedSnssaiInAmfTa(*allowedSnssai.AllowedSnssai, nfId, tai) {
+			if CheckSupportedSnssaiInAmfTa(allowedSnssai.AllowedSnssai, nfId, tai) {
 				continue
 			} else {
 				return false
@@ -400,7 +266,7 @@ func CheckAllowedNssaiInAmfTa(allowedNssaiList []models.AllowedNssai, nfId strin
 // Check whether S-NSSAI is standard or non-standard value
 // A standard S-NSSAI is only comprised of a standardized SST value and no SD
 func CheckStandardSnssai(snssai models.Snssai) bool {
-	if snssai.Sst >= 1 && snssai.Sst <= 3 && snssai.Sd == "" {
+	if snssai.GetSst() >= 1 && snssai.GetSst() <= 3 && snssai.GetSd() == "" {
 		return true
 	}
 	return false
@@ -408,81 +274,24 @@ func CheckStandardSnssai(snssai models.Snssai) bool {
 
 // Check whether the NSSAI contains the specific S-NSSAI
 func CheckSnssaiInNssai(targetSnssai models.Snssai, nssai []models.Snssai) bool {
-	logger.Util.Debugf("Requested NSSAI -> SST=%d SD=%s", targetSnssai.Sst, targetSnssai.Sd)
-
-	for i, snssai := range nssai {
-		logger.Util.Debugf("Configured NSSAI[%d] -> SST=%d SD=%s", i, snssai.Sst, snssai.Sd)
-
-		sstMatch := snssai.Sst == targetSnssai.Sst
-		sdMatch := snssai.Sd == targetSnssai.Sd
-
-		logger.Util.Infof("Comparison Result[%d] -> SST Match=%v, SD Match=%v", i, sstMatch, sdMatch)
-
-		if sstMatch && sdMatch {
-			logger.Util.Infof("NSSAI MATCH FOUND at index %d", i)
-			logger.Util.Infof("==== CheckSnssaiInNssai END ====")
+	targetSnssaiKey := factory.SnssaiToKey(targetSnssai)
+	for _, snssai := range nssai {
+		if factory.SnssaiToKey(snssai) == targetSnssaiKey {
 			return true
 		}
-
-		if !sstMatch || !sdMatch {
-			logger.Util.Warnf("NSSAI mismatch at index %d -> Requested(SST=%d SD=%s) vs Configured(SST=%d SD=%s)",
-				i,
-				targetSnssai.Sst, targetSnssai.Sd,
-				snssai.Sst, snssai.Sd,
-			)
-		}
 	}
-
-	logger.Util.Warnf("No matching NSSAI found in configured list")
 	return false
 }
 
+// Get S-NSSAI mappings of the given Home PLMN ID from configuration
 func GetMappingOfPlmnFromConfig(homePlmnId models.PlmnId) []models.MappingOfSnssai {
 	factory.ConfigLock.RLock()
 	defer factory.ConfigLock.RUnlock()
-
-	logger.CfgLog.Infof("GetMappingOfPlmnFromConfig called with HomePlmnId: MCC=%s, MNC=%s",
-		homePlmnId.Mcc, homePlmnId.Mnc)
-
-	if factory.NssfConfig.Configuration == nil {
-		logger.CfgLog.Errorf("NSSF Config or Configuration is nil")
-		return nil
-	}
-	logger.CfgLog.Infof("MappingListFromPlmn length: %d",
-		len(factory.NssfConfig.Configuration.MappingListFromPlmn))
-
-	if factory.NssfConfig.Configuration.MappingListFromPlmn == nil {
-		logger.CfgLog.Warn("MappingListFromPlmn is nil")
-	}
-
-	for idx, mappingFromPlmn := range factory.NssfConfig.Configuration.MappingListFromPlmn {
-		if mappingFromPlmn.HomePlmnId == nil {
-			logger.CfgLog.Warnf("MappingListFromPlmn[%d] has nil HomePlmnId", idx)
-			continue
-		}
-
-		logger.CfgLog.Infof("Checking MappingListFromPlmn[%d]: MCC=%s, MNC=%s",
-			idx,
-			mappingFromPlmn.HomePlmnId.Mcc,
-			mappingFromPlmn.HomePlmnId.Mnc,
-		)
-
+	for _, mappingFromPlmn := range factory.NssfConfig.Configuration.MappingListFromPlmn {
 		if *mappingFromPlmn.HomePlmnId == homePlmnId {
-			logger.CfgLog.Infof("Match found for HomePlmnId at index %d", idx)
-
-			if mappingFromPlmn.MappingOfSnssai == nil {
-				logger.CfgLog.Warnf("MappingOfSnssai is nil for matched PLMN at index %d", idx)
-			} else {
-				logger.CfgLog.Infof("MappingOfSnssai count: %d", len(mappingFromPlmn.MappingOfSnssai))
-			}
-
 			return mappingFromPlmn.MappingOfSnssai
 		}
 	}
-
-	logger.CfgLog.Infof("No mapping found for HomePlmnId: MCC=%s, MNC=%s",
-		homePlmnId.Mcc, homePlmnId.Mnc)
-
 	return nil
 }
 
@@ -490,8 +299,9 @@ func GetMappingOfPlmnFromConfig(homePlmnId models.PlmnId) []models.MappingOfSnss
 func GetNsiInformationListFromConfig(snssai models.Snssai) []models.NsiInformation {
 	factory.ConfigLock.RLock()
 	defer factory.ConfigLock.RUnlock()
+	targetKey := factory.SnssaiToKey(snssai)
 	for _, nsiConfig := range factory.NssfConfig.Configuration.NsiList {
-		if *nsiConfig.Snssai == snssai {
+		if factory.SnssaiToKey(*nsiConfig.Snssai) == targetKey {
 			return nsiConfig.NsiInformationList
 		}
 	}
@@ -502,9 +312,7 @@ func GetNsiInformationListFromConfig(snssai models.Snssai) []models.NsiInformati
 func GetAccessTypeFromConfig(tai models.Tai) models.AccessType {
 	factory.ConfigLock.RLock()
 	defer factory.ConfigLock.RUnlock()
-	logger.Util.Infof("Checking length[%d]", len(factory.NssfConfig.Configuration.TaList))
-	for i, taConfig := range factory.NssfConfig.Configuration.TaList {
-		logger.Util.Infof("Checking TA[%d]: %+v", i, taConfig.Tai)
+	for _, taConfig := range factory.NssfConfig.Configuration.TaList {
 		if reflect.DeepEqual(*taConfig.Tai, tai) {
 			return *taConfig.AccessType
 		}
@@ -514,13 +322,17 @@ func GetAccessTypeFromConfig(tai models.Tai) models.AccessType {
 		logger.Util.Errorf("marshal error in GetAccessTypeFromConfig: %+v", err)
 	}
 	logger.Util.Warnf("no TA %s in NSSF configuration", e)
-	return models.AccessType__3_GPP_ACCESS
+	return models.ACCESSTYPE__3_GPP_ACCESS
 }
 
 // Get restricted S-NSSAI list of the given TAI from configuration
 func GetRestrictedSnssaiListFromConfig(tai models.Tai) []models.RestrictedSnssai {
 	factory.ConfigLock.RLock()
 	defer factory.ConfigLock.RUnlock()
+	return getRestrictedSnssaiListFromConfigLocked(tai)
+}
+
+func getRestrictedSnssaiListFromConfigLocked(tai models.Tai) []models.RestrictedSnssai {
 	for _, taConfig := range factory.NssfConfig.Configuration.TaList {
 		if reflect.DeepEqual(*taConfig.Tai, tai) {
 			if len(taConfig.RestrictedSnssaiList) != 0 {
@@ -541,15 +353,16 @@ func GetRestrictedSnssaiListFromConfig(tai models.Tai) []models.RestrictedSnssai
 // Get authorized NSSAI availability data of the given NF ID and TAI from configuration
 func AuthorizeOfAmfTaFromConfig(nfId string, tai models.Tai) (models.AuthorizedNssaiAvailabilityData, error) {
 	var authorizedNssaiAvailabilityData models.AuthorizedNssaiAvailabilityData
-	authorizedNssaiAvailabilityData.Tai = new(models.Tai)
-	*authorizedNssaiAvailabilityData.Tai = tai
+	authorizedNssaiAvailabilityData.Tai = tai
 
+	factory.ConfigLock.RLock()
+	defer factory.ConfigLock.RUnlock()
 	for _, amfConfig := range factory.NssfConfig.Configuration.AmfList {
 		if amfConfig.NfId == nfId {
 			for _, supportedNssaiAvailabilityData := range amfConfig.SupportedNssaiAvailabilityData {
-				if reflect.DeepEqual(*supportedNssaiAvailabilityData.Tai, tai) {
+				if reflect.DeepEqual(supportedNssaiAvailabilityData.Tai, tai) {
 					authorizedNssaiAvailabilityData.SupportedSnssaiList = supportedNssaiAvailabilityData.SupportedSnssaiList
-					authorizedNssaiAvailabilityData.RestrictedSnssaiList = GetRestrictedSnssaiListFromConfig(tai)
+					authorizedNssaiAvailabilityData.RestrictedSnssaiList = getRestrictedSnssaiListFromConfigLocked(tai)
 
 					// TODO: Sort the returned slice
 					return authorizedNssaiAvailabilityData, nil
@@ -577,10 +390,9 @@ func AuthorizeOfAmfFromConfig(nfId string) ([]models.AuthorizedNssaiAvailability
 		if amfConfig.NfId == nfId {
 			for _, supportedNssaiAvailabilityData := range amfConfig.SupportedNssaiAvailabilityData {
 				var authorizedNssaiAvailabilityData models.AuthorizedNssaiAvailabilityData
-				authorizedNssaiAvailabilityData.Tai = new(models.Tai)
-				*authorizedNssaiAvailabilityData.Tai = *supportedNssaiAvailabilityData.Tai
+				authorizedNssaiAvailabilityData.Tai = supportedNssaiAvailabilityData.Tai
 				authorizedNssaiAvailabilityData.SupportedSnssaiList = supportedNssaiAvailabilityData.SupportedSnssaiList
-				authorizedNssaiAvailabilityData.RestrictedSnssaiList = GetRestrictedSnssaiListFromConfig(*authorizedNssaiAvailabilityData.Tai)
+				authorizedNssaiAvailabilityData.RestrictedSnssaiList = getRestrictedSnssaiListFromConfigLocked(authorizedNssaiAvailabilityData.Tai)
 
 				authorizedNssaiAvailabilityDataList = append(authorizedNssaiAvailabilityDataList, authorizedNssaiAvailabilityData)
 			}
@@ -595,14 +407,15 @@ func AuthorizeOfAmfFromConfig(nfId string) ([]models.AuthorizedNssaiAvailability
 func AuthorizeOfTaListFromConfig(taiList []models.Tai) []models.AuthorizedNssaiAvailabilityData {
 	var authorizedNssaiAvailabilityDataList []models.AuthorizedNssaiAvailabilityData
 
+	factory.ConfigLock.RLock()
+	defer factory.ConfigLock.RUnlock()
 	for _, taConfig := range factory.NssfConfig.Configuration.TaList {
 		for _, tai := range taiList {
 			if reflect.DeepEqual(*taConfig.Tai, tai) {
 				var authorizedNssaiAvailabilityData models.AuthorizedNssaiAvailabilityData
-				authorizedNssaiAvailabilityData.Tai = new(models.Tai)
-				*authorizedNssaiAvailabilityData.Tai = tai
-				authorizedNssaiAvailabilityData.SupportedSnssaiList = taConfig.SupportedSnssaiList
-				authorizedNssaiAvailabilityData.RestrictedSnssaiList = GetRestrictedSnssaiListFromConfig(tai)
+				authorizedNssaiAvailabilityData.SetTai(tai)
+				authorizedNssaiAvailabilityData.SetSupportedSnssaiList(taConfig.SupportedSnssaiList)
+				authorizedNssaiAvailabilityData.SetRestrictedSnssaiList(getRestrictedSnssaiListFromConfigLocked(tai))
 
 				authorizedNssaiAvailabilityDataList = append(authorizedNssaiAvailabilityDataList, authorizedNssaiAvailabilityData)
 			}
@@ -611,27 +424,12 @@ func AuthorizeOfTaListFromConfig(taiList []models.Tai) []models.AuthorizedNssaiA
 	return authorizedNssaiAvailabilityDataList
 }
 
-// Get supported S-NSSAI list of the given NF ID and TAI from configuration
-func GetSupportedSnssaiListFromConfig(nfId string, tai models.Tai) []models.Snssai {
-	for _, amfConfig := range factory.NssfConfig.Configuration.AmfList {
-		if amfConfig.NfId == nfId {
-			for _, supportedNssaiAvailabilityData := range amfConfig.SupportedNssaiAvailabilityData {
-				if reflect.DeepEqual(*supportedNssaiAvailabilityData.Tai, tai) {
-					return supportedNssaiAvailabilityData.SupportedSnssaiList
-				}
-			}
-			return nil
-		}
-	}
-	return nil
-}
-
 // Find target S-NSSAI mapping with serving S-NSSAIs from mapping of S-NSSAI(s)
 func FindMappingWithServingSnssai(
 	snssai models.Snssai, mappings []models.MappingOfSnssai,
 ) (models.MappingOfSnssai, bool) {
 	for _, mapping := range mappings {
-		if *mapping.ServingSnssai == snssai {
+		if factory.SnssaiToKey(mapping.GetServingSnssai()) == factory.SnssaiToKey(snssai) {
 			return mapping, true
 		}
 	}
@@ -641,7 +439,7 @@ func FindMappingWithServingSnssai(
 // Find target S-NSSAI mapping with home S-NSSAIs from mapping of S-NSSAI(s)
 func FindMappingWithHomeSnssai(snssai models.Snssai, mappings []models.MappingOfSnssai) (models.MappingOfSnssai, bool) {
 	for _, mapping := range mappings {
-		if *mapping.HomeSnssai == snssai {
+		if factory.SnssaiToKey(mapping.GetHomeSnssai()) == factory.SnssaiToKey(snssai) {
 			return mapping, true
 		}
 	}
@@ -654,13 +452,13 @@ func AddAllowedSnssai(allowedSnssai models.AllowedSnssai, accessType models.Acce
 ) {
 	hitAllowedNssai := false
 	allowedNssaiNum := 8
-	for i := range authorizedNetworkSliceInfo.AllowedNssaiList {
-		if authorizedNetworkSliceInfo.AllowedNssaiList[i].AccessType == accessType {
+	for i := range authorizedNetworkSliceInfo.GetAllowedNssaiList() {
+		if authorizedNetworkSliceInfo.GetAllowedNssaiList()[i].AccessType == accessType {
 			hitAllowedNssai = true
-			if len(authorizedNetworkSliceInfo.AllowedNssaiList[i].AllowedSnssaiList) == allowedNssaiNum {
+			if len(authorizedNetworkSliceInfo.GetAllowedNssaiList()[i].AllowedSnssaiList) == allowedNssaiNum {
 				logger.Util.Infoln("unable to add a new Allowed S-NSSAI since already eight S-NSSAIs in Allowed NSSAI")
 			} else {
-				authorizedNetworkSliceInfo.AllowedNssaiList[i].AllowedSnssaiList = append(authorizedNetworkSliceInfo.AllowedNssaiList[i].AllowedSnssaiList, allowedSnssai)
+				authorizedNetworkSliceInfo.GetAllowedNssaiList()[i].AllowedSnssaiList = append(authorizedNetworkSliceInfo.GetAllowedNssaiList()[i].AllowedSnssaiList, allowedSnssai)
 			}
 			break
 		}
@@ -671,7 +469,7 @@ func AddAllowedSnssai(allowedSnssai models.AllowedSnssai, accessType models.Acce
 		allowedNssaiElement.AllowedSnssaiList = append(allowedNssaiElement.AllowedSnssaiList, allowedSnssai)
 		allowedNssaiElement.AccessType = accessType
 
-		authorizedNetworkSliceInfo.AllowedNssaiList = append(authorizedNetworkSliceInfo.AllowedNssaiList, allowedNssaiElement)
+		authorizedNetworkSliceInfo.SetAllowedNssaiList(append(authorizedNetworkSliceInfo.GetAllowedNssaiList(), allowedNssaiElement))
 	}
 }
 
@@ -679,7 +477,7 @@ func AddAllowedSnssai(allowedSnssai models.AllowedSnssai, accessType models.Acce
 func AddAmfInformation(tai models.Tai, authorizedNetworkSliceInfo *models.AuthorizedNetworkSliceInfo) {
 	factory.ConfigLock.RLock()
 	defer factory.ConfigLock.RUnlock()
-	if len(authorizedNetworkSliceInfo.AllowedNssaiList) == 0 {
+	if len(authorizedNetworkSliceInfo.GetAllowedNssaiList()) == 0 {
 		return
 	}
 
@@ -691,9 +489,9 @@ func AddAmfInformation(tai models.Tai, authorizedNetworkSliceInfo *models.Author
 	// TODO: Policies of AMF selection (e.g. load balance between AMF instances)
 	for _, amfSetConfig := range factory.NssfConfig.Configuration.AmfSetList {
 		hitAllowedNssai := true
-		for _, allowedNssai := range authorizedNetworkSliceInfo.AllowedNssaiList {
-			for _, allowedSnssai := range allowedNssai.AllowedSnssaiList {
-				if CheckSupportedNssaiAvailabilityData(*allowedSnssai.AllowedSnssai,
+		for _, allowedNssai := range authorizedNetworkSliceInfo.GetAllowedNssaiList() {
+			for _, allowedSnssai := range allowedNssai.GetAllowedSnssaiList() {
+				if CheckSupportedNssaiAvailabilityData(allowedSnssai.AllowedSnssai,
 					tai, amfSetConfig.SupportedNssaiAvailabilityData) {
 					continue
 				} else {
@@ -710,14 +508,14 @@ func AddAmfInformation(tai models.Tai, authorizedNetworkSliceInfo *models.Author
 			continue
 		} else {
 			// Add AMF Set to Authorized Network Slice Info
-			if len(amfSetConfig.AmfList) != 0 {
+			if len(amfSetConfig.AmfList) > 0 {
 				// List of candidate AMF(s) provided in configuration
-				authorizedNetworkSliceInfo.CandidateAmfList = append(authorizedNetworkSliceInfo.CandidateAmfList, amfSetConfig.AmfList...)
+				authorizedNetworkSliceInfo.SetCandidateAmfList(append(authorizedNetworkSliceInfo.GetCandidateAmfList(), amfSetConfig.AmfList...))
 			} else {
 				// TODO: Possibly querying the NRF
-				authorizedNetworkSliceInfo.TargetAmfSet = amfSetConfig.AmfSetId
+				authorizedNetworkSliceInfo.SetTargetAmfSet(amfSetConfig.AmfSetId)
 				// The API URI of the NRF may be included if target AMF Set is included
-				authorizedNetworkSliceInfo.NrfAmfSet = amfSetConfig.NrfAmfSet
+				authorizedNetworkSliceInfo.SetNrfAmfSet(amfSetConfig.NrfAmfSet)
 			}
 			return
 		}
@@ -728,9 +526,9 @@ func AddAmfInformation(tai models.Tai, authorizedNetworkSliceInfo *models.Author
 	hitAmf := false
 	for _, amfConfig := range factory.NssfConfig.Configuration.AmfList {
 		hitAllowedNssai := true
-		for _, allowedNssai := range authorizedNetworkSliceInfo.AllowedNssaiList {
+		for _, allowedNssai := range authorizedNetworkSliceInfo.GetAllowedNssaiList() {
 			for _, allowedSnssai := range allowedNssai.AllowedSnssaiList {
-				if CheckSupportedNssaiAvailabilityData(*allowedSnssai.AllowedSnssai,
+				if CheckSupportedNssaiAvailabilityData(allowedSnssai.AllowedSnssai,
 					tai, amfConfig.SupportedNssaiAvailabilityData) {
 					continue
 				} else {
@@ -747,7 +545,7 @@ func AddAmfInformation(tai models.Tai, authorizedNetworkSliceInfo *models.Author
 			continue
 		} else {
 			// Add AMF Set to Authorized Network Slice Info
-			authorizedNetworkSliceInfo.CandidateAmfList = append(authorizedNetworkSliceInfo.CandidateAmfList, amfConfig.NfId)
+			authorizedNetworkSliceInfo.SetCandidateAmfList(append(authorizedNetworkSliceInfo.GetCandidateAmfList(), amfConfig.NfId))
 			hitAmf = true
 		}
 	}

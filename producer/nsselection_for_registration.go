@@ -14,15 +14,16 @@ package producer
 import (
 	"net/http"
 
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/utils"
+	"github.com/omec-project/nssf/factory"
 	"github.com/omec-project/nssf/logger"
-	"github.com/omec-project/nssf/plugin"
 	"github.com/omec-project/nssf/util"
-	"github.com/omec-project/openapi/models"
 )
 
 // Set Allowed NSSAI with Subscribed S-NSSAI(s) which are marked as default S-NSSAI(s)
 func useDefaultSubscribedSnssai(
-	param plugin.NsselectionQueryParameter, authorizedNetworkSliceInfo *models.AuthorizedNetworkSliceInfo,
+	param NsselectionQueryParameter, authorizedNetworkSliceInfo *models.AuthorizedNetworkSliceInfo,
 ) {
 	var mappingOfSnssai []models.MappingOfSnssai
 	if param.HomePlmnId != nil {
@@ -47,25 +48,25 @@ func useDefaultSubscribedSnssai(
 		}
 	}
 
-	for _, subscribedSnssai := range param.SliceInfoRequestForRegistration.SubscribedNssai {
-		if subscribedSnssai.DefaultIndication {
+	for _, subscribedSnssai := range param.SliceInfoRequestForRegistration.GetSubscribedNssai() {
+		if subscribedSnssai.GetDefaultIndication() {
 			// Subscribed S-NSSAI is marked as default S-NSSAI
 
 			var mappingOfSubscribedSnssai models.Snssai
 			// TODO: Compared with Restricted S-NSSAI list in configuration under roaming scenario
-			if param.HomePlmnId != nil && !util.CheckStandardSnssai(*subscribedSnssai.SubscribedSnssai) {
-				targetMapping, found := util.FindMappingWithHomeSnssai(*subscribedSnssai.SubscribedSnssai, mappingOfSnssai)
+			if param.HomePlmnId != nil && !util.CheckStandardSnssai(subscribedSnssai.GetSubscribedSnssai()) {
+				targetMapping, found := util.FindMappingWithHomeSnssai(subscribedSnssai.GetSubscribedSnssai(), mappingOfSnssai)
 
 				if !found {
-					logger.Nsselection.Debugf("no mapping of Subscribed S-NSSAI %+v in PLMN %+v in NSSF configuration",
-						*subscribedSnssai.SubscribedSnssai,
+					logger.Nsselection.Warnf("no mapping of Subscribed S-NSSAI %+v in PLMN %+v in NSSF configuration",
+						subscribedSnssai.GetSubscribedSnssai(),
 						*param.HomePlmnId)
 					continue
 				} else {
-					mappingOfSubscribedSnssai = *targetMapping.ServingSnssai
+					mappingOfSubscribedSnssai = targetMapping.GetServingSnssai()
 				}
 			} else {
-				mappingOfSubscribedSnssai = *subscribedSnssai.SubscribedSnssai
+				mappingOfSubscribedSnssai = subscribedSnssai.GetSubscribedSnssai()
 			}
 
 			if param.Tai != nil && !util.CheckSupportedSnssaiInTa(mappingOfSubscribedSnssai, *param.Tai) {
@@ -73,23 +74,21 @@ func useDefaultSubscribedSnssai(
 			}
 
 			var allowedSnssaiElement models.AllowedSnssai
-			allowedSnssaiElement.AllowedSnssai = new(models.Snssai)
-			*allowedSnssaiElement.AllowedSnssai = mappingOfSubscribedSnssai
+			allowedSnssaiElement.SetAllowedSnssai(mappingOfSubscribedSnssai)
 			nsiInformationList := util.GetNsiInformationListFromConfig(mappingOfSubscribedSnssai)
 			if nsiInformationList != nil {
 				// TODO: `NsiInformationList` should be slice in `AllowedSnssai` instead of pointer of slice
 				allowedSnssaiElement.NsiInformationList = append(allowedSnssaiElement.NsiInformationList,
 					nsiInformationList...)
 			}
-			if param.HomePlmnId != nil && !util.CheckStandardSnssai(*subscribedSnssai.SubscribedSnssai) {
-				allowedSnssaiElement.MappedHomeSnssai = new(models.Snssai)
-				*allowedSnssaiElement.MappedHomeSnssai = *subscribedSnssai.SubscribedSnssai
+			if param.HomePlmnId != nil && !util.CheckStandardSnssai(subscribedSnssai.GetSubscribedSnssai()) {
+				allowedSnssaiElement.SetMappedHomeSnssai(subscribedSnssai.GetSubscribedSnssai())
 			}
 
 			// Default Access Type is set to 3GPP Access if no TAI is provided
 			// TODO: Depend on operator implementation, it may also return S-NSSAIs in all valid Access Type if
 			//       UE's Access Type could not be identified
-			accessType := models.AccessType__3_GPP_ACCESS
+			accessType := models.ACCESSTYPE__3_GPP_ACCESS
 			if param.Tai != nil {
 				accessType = util.GetAccessTypeFromConfig(*param.Tai)
 			}
@@ -101,9 +100,9 @@ func useDefaultSubscribedSnssai(
 
 // Set Configured NSSAI with S-NSSAI(s) in Requested NSSAI which are marked as Default Configured NSSAI
 func useDefaultConfiguredNssai(
-	param plugin.NsselectionQueryParameter, authorizedNetworkSliceInfo *models.AuthorizedNetworkSliceInfo,
+	param NsselectionQueryParameter, authorizedNetworkSliceInfo *models.AuthorizedNetworkSliceInfo,
 ) {
-	for _, requestedSnssai := range param.SliceInfoRequestForRegistration.RequestedNssai {
+	for _, requestedSnssai := range param.SliceInfoRequestForRegistration.GetRequestedNssai() {
 		// Check whether the Default Configured S-NSSAI is standard, which could be commonly decided by all roaming partners
 		if !util.CheckStandardSnssai(requestedSnssai) {
 			logger.Nsselection.Infof("s-nssai %+v in Requested NSSAI which based on Default Configured NSSAI is not standard",
@@ -112,13 +111,12 @@ func useDefaultConfiguredNssai(
 		}
 
 		// Check whether the Default Configured S-NSSAI is subscribed
-		for _, subscribedSnssai := range param.SliceInfoRequestForRegistration.SubscribedNssai {
-			if requestedSnssai == *subscribedSnssai.SubscribedSnssai {
-				var configuredSnssai models.ConfiguredSnssai
-				configuredSnssai.ConfiguredSnssai = new(models.Snssai)
-				*configuredSnssai.ConfiguredSnssai = requestedSnssai
+		for _, subscribedSnssai := range param.SliceInfoRequestForRegistration.GetSubscribedNssai() {
+			if factory.SnssaiToKey(requestedSnssai) == factory.SnssaiToKey(subscribedSnssai.GetSubscribedSnssai()) {
+				configuredSnssai := models.NewConfiguredSnssaiWithDefaults()
+				configuredSnssai.SetConfiguredSnssai(requestedSnssai)
 
-				authorizedNetworkSliceInfo.ConfiguredNssai = append(authorizedNetworkSliceInfo.ConfiguredNssai, configuredSnssai)
+				authorizedNetworkSliceInfo.SetConfiguredNssai(append(authorizedNetworkSliceInfo.GetConfiguredNssai(), *configuredSnssai))
 				break
 			}
 		}
@@ -127,7 +125,7 @@ func useDefaultConfiguredNssai(
 
 // Set Configured NSSAI with Subscribed S-NSSAI(s)
 func setConfiguredNssai(
-	param plugin.NsselectionQueryParameter, authorizedNetworkSliceInfo *models.AuthorizedNetworkSliceInfo,
+	param NsselectionQueryParameter, authorizedNetworkSliceInfo *models.AuthorizedNetworkSliceInfo,
 ) {
 	var mappingOfSnssai []models.MappingOfSnssai
 	if param.HomePlmnId != nil {
@@ -140,40 +138,38 @@ func setConfiguredNssai(
 		}
 	}
 
-	for _, subscribedSnssai := range param.SliceInfoRequestForRegistration.SubscribedNssai {
+	for _, subscribedSnssai := range param.SliceInfoRequestForRegistration.GetSubscribedNssai() {
 		var mappingOfSubscribedSnssai models.Snssai
-		if param.HomePlmnId != nil && !util.CheckStandardSnssai(*subscribedSnssai.SubscribedSnssai) {
-			targetMapping, found := util.FindMappingWithHomeSnssai(*subscribedSnssai.SubscribedSnssai, mappingOfSnssai)
+		if param.HomePlmnId != nil && !util.CheckStandardSnssai(subscribedSnssai.GetSubscribedSnssai()) {
+			targetMapping, found := util.FindMappingWithHomeSnssai(subscribedSnssai.GetSubscribedSnssai(), mappingOfSnssai)
 
 			if !found {
 				logger.Nsselection.Warnf("no mapping of Subscribed S-NSSAI %+v in PLMN %+v in NSSF configuration",
-					*subscribedSnssai.SubscribedSnssai,
+					subscribedSnssai.GetSubscribedSnssai(),
 					*param.HomePlmnId)
 				continue
 			} else {
-				mappingOfSubscribedSnssai = *targetMapping.ServingSnssai
+				mappingOfSubscribedSnssai = targetMapping.GetServingSnssai()
 			}
 		} else {
-			mappingOfSubscribedSnssai = *subscribedSnssai.SubscribedSnssai
+			mappingOfSubscribedSnssai = subscribedSnssai.GetSubscribedSnssai()
 		}
 
-		if util.CheckSupportedSnssaiInPlmn(mappingOfSubscribedSnssai, *param.Tai.PlmnId) {
-			var configuredSnssai models.ConfiguredSnssai
-			configuredSnssai.ConfiguredSnssai = new(models.Snssai)
-			*configuredSnssai.ConfiguredSnssai = mappingOfSubscribedSnssai
-			if param.HomePlmnId != nil && !util.CheckStandardSnssai(*subscribedSnssai.SubscribedSnssai) {
-				configuredSnssai.MappedHomeSnssai = new(models.Snssai)
-				*configuredSnssai.MappedHomeSnssai = *subscribedSnssai.SubscribedSnssai
+		if util.CheckSupportedSnssaiInPlmn(mappingOfSubscribedSnssai, param.Tai.GetPlmnId()) {
+			configuredSnssai := models.NewConfiguredSnssaiWithDefaults()
+			configuredSnssai.SetConfiguredSnssai(mappingOfSubscribedSnssai)
+			if param.HomePlmnId != nil && !util.CheckStandardSnssai(subscribedSnssai.GetSubscribedSnssai()) {
+				configuredSnssai.SetMappedHomeSnssai(subscribedSnssai.GetSubscribedSnssai())
 			}
 
-			authorizedNetworkSliceInfo.ConfiguredNssai = append(authorizedNetworkSliceInfo.ConfiguredNssai, configuredSnssai)
+			authorizedNetworkSliceInfo.SetConfiguredNssai(append(authorizedNetworkSliceInfo.GetConfiguredNssai(), *configuredSnssai))
 		}
 	}
 }
 
 // Network slice selection for registration
 // The function is executed when the IE, `slice-info-request-for-registration`, is provided in query parameters
-func nsselectionForRegistration(param plugin.NsselectionQueryParameter,
+func nsselectionForRegistration(param NsselectionQueryParameter,
 	authorizedNetworkSliceInfo *models.AuthorizedNetworkSliceInfo,
 	problemDetails *models.ProblemDetails,
 ) int {
@@ -184,15 +180,15 @@ func nsselectionForRegistration(param plugin.NsselectionQueryParameter,
 			// If Home PLMN is not supported, we cannot select slices.
 			// Return 403 Forbidden instead of 200 OK.
 			logger.Nsselection.Warnf("Home PLMN %+v not supported. Returning 403.", *param.HomePlmnId)
-			authorizedNetworkSliceInfo.RejectedNssaiInPlmn = append(authorizedNetworkSliceInfo.RejectedNssaiInPlmn, param.SliceInfoRequestForRegistration.RequestedNssai...)
+			rejectedNssaiInPlmn := append(authorizedNetworkSliceInfo.GetRejectedNssaiInPlmn(), param.SliceInfoRequestForRegistration.GetRequestedNssai()...)
+			authorizedNetworkSliceInfo.SetRejectedNssaiInPlmn(rejectedNssaiInPlmn)
 
-			*problemDetails = models.ProblemDetails{
-				Title:  util.UNSUPPORTED_RESOURCE,
-				Status: http.StatusForbidden,
-				Detail: "Home PLMN is not supported",
-				Cause:  "SNSSAI_NOT_SUPPORTED",
-			}
-
+			*problemDetails = *utils.ProblemDetails(
+				util.UNSUPPORTED_RESOURCE,
+				http.StatusForbidden,
+				"Home PLMN is not supported",
+			)
+			problemDetails.SetCause(utils.CauseSnssaiNotSupported)
 			status = http.StatusForbidden
 			return status
 		}
@@ -201,25 +197,23 @@ func nsselectionForRegistration(param plugin.NsselectionQueryParameter,
 	if param.Tai != nil {
 		// Check whether UE's current TA is supported when UE provides TAI
 		if !util.CheckSupportedTa(*param.Tai) {
-			// TA is not supported. We must return 403, not 200.
 			logger.Nsselection.Warnf("TA %+v not supported. Returning 403.", *param.Tai)
-			authorizedNetworkSliceInfo.RejectedNssaiInTa = append(authorizedNetworkSliceInfo.RejectedNssaiInTa, param.SliceInfoRequestForRegistration.RequestedNssai...)
+			rejectedNssaiInTa := append(authorizedNetworkSliceInfo.GetRejectedNssaiInTa(), param.SliceInfoRequestForRegistration.GetRequestedNssai()...)
+			authorizedNetworkSliceInfo.SetRejectedNssaiInTa(rejectedNssaiInTa)
 
 			// Populate Error Details
-			*problemDetails = models.ProblemDetails{
-				Title:  util.UNSUPPORTED_RESOURCE,
-				Status: http.StatusForbidden,
-				Detail: "Tracking Area (TA) is not supported",
-				Cause:  "SNSSAI_NOT_SUPPORTED",
-			}
-
-			// Return 403
+			*problemDetails = *utils.ProblemDetails(
+				util.UNSUPPORTED_RESOURCE,
+				http.StatusForbidden,
+				"Tracking Area (TA) is not supported",
+			)
+			problemDetails.SetCause(utils.CauseSnssaiNotSupported)
 			status = http.StatusForbidden
 			return status
 		}
 	}
 
-	if param.SliceInfoRequestForRegistration.RequestMapping {
+	if param.SliceInfoRequestForRegistration.GetRequestMapping() {
 		// Based on TS 29.531 v15.2.0, when `requestMapping` is set to true, the NSSF shall return the VPLMN specific
 		// mapped S-NSSAI values for the S-NSSAI values in `subscribedNssai`. But also `sNssaiForMapping` shall be
 		// provided if `requestMapping` is set to true. In the implementation, the NSSF would return mapped S-NSSAIs
@@ -227,18 +221,10 @@ func nsselectionForRegistration(param plugin.NsselectionQueryParameter,
 
 		if param.HomePlmnId == nil {
 			problemDetail := "[Query Parameter] `home-plmn-id` should be provided when requesting VPLMN specific mapped S-NSSAI values"
-			*problemDetails = models.ProblemDetails{
-				Title:  util.INVALID_REQUEST,
-				Status: http.StatusBadRequest,
-				Detail: problemDetail,
-				InvalidParams: []models.InvalidParam{
-					{
-						Param:  "home-plmn-id",
-						Reason: problemDetail,
-					},
-				},
-			}
-
+			invalidParam := models.NewInvalidParam("home-plmn-id")
+			invalidParam.SetReason(problemDetail)
+			invalidParams := []models.InvalidParam{*invalidParam}
+			*problemDetails = *utils.ProblemDetailsWithInvalidParams(util.INVALID_REQUEST, http.StatusBadRequest, problemDetail, invalidParams)
 			status = http.StatusBadRequest
 			return status
 		}
@@ -247,42 +233,29 @@ func nsselectionForRegistration(param plugin.NsselectionQueryParameter,
 
 		if mappingOfSnssai != nil {
 			// Find mappings for S-NSSAIs in `subscribedSnssai`
-			for _, subscribedSnssai := range param.SliceInfoRequestForRegistration.SubscribedNssai {
-				if util.CheckStandardSnssai(*subscribedSnssai.SubscribedSnssai) {
-					logger.Nsselection.Debugf("Standard NSSAI → allowing directly")
-
-					var allowedSnssaiElement models.AllowedSnssai
-					allowedSnssaiElement.AllowedSnssai = new(models.Snssai)
-					*allowedSnssaiElement.AllowedSnssai = *subscribedSnssai.SubscribedSnssai
-
-					accessType := models.AccessType__3_GPP_ACCESS
-					if param.Tai != nil {
-						accessType = util.GetAccessTypeFromConfig(*param.Tai)
-					}
-
-					util.AddAllowedSnssai(allowedSnssaiElement, accessType, authorizedNetworkSliceInfo)
+			for _, subscribedSnssai := range param.SliceInfoRequestForRegistration.GetSubscribedNssai() {
+				if util.CheckStandardSnssai(subscribedSnssai.GetSubscribedSnssai()) {
 					continue
 				}
 
-				targetMapping, found := util.FindMappingWithHomeSnssai(*subscribedSnssai.SubscribedSnssai, mappingOfSnssai)
+				targetMapping, found := util.FindMappingWithHomeSnssai(subscribedSnssai.GetSubscribedSnssai(), mappingOfSnssai)
 
 				if !found {
-					logger.Nsselection.Debugf("no mapping of Subscribed S-NSSAI %+v in PLMN %+v in NSSF configuration",
-						*subscribedSnssai.SubscribedSnssai,
+					logger.Nsselection.Warnf("no mapping of Subscribed S-NSSAI %+v in PLMN %+v in NSSF configuration",
+						subscribedSnssai.GetSubscribedSnssai(),
 						*param.HomePlmnId)
 					continue
 				} else {
 					// Add mappings to Allowed NSSAI list
 					var allowedSnssaiElement models.AllowedSnssai
-					allowedSnssaiElement.AllowedSnssai = new(models.Snssai)
-					*allowedSnssaiElement.AllowedSnssai = *targetMapping.ServingSnssai
-					allowedSnssaiElement.MappedHomeSnssai = new(models.Snssai)
-					*allowedSnssaiElement.MappedHomeSnssai = *subscribedSnssai.SubscribedSnssai
+					allowedSnssaiElement.AllowedSnssai = targetMapping.GetServingSnssai()
+					mappedHomeSnssai := subscribedSnssai.GetSubscribedSnssai()
+					allowedSnssaiElement.MappedHomeSnssai = &mappedHomeSnssai
 
 					// Default Access Type is set to 3GPP Access if no TAI is provided
 					// TODO: Depend on operator implementation, it may also return S-NSSAIs in all valid Access Type if
 					//       UE's Access Type could not be identified
-					accessType := models.AccessType__3_GPP_ACCESS
+					accessType := models.ACCESSTYPE__3_GPP_ACCESS
 					if param.Tai != nil {
 						accessType = util.GetAccessTypeFromConfig(*param.Tai)
 					}
@@ -292,7 +265,7 @@ func nsselectionForRegistration(param plugin.NsselectionQueryParameter,
 			}
 
 			// Find mappings for S-NSSAIs in `sNssaiForMapping`
-			for _, snssai := range param.SliceInfoRequestForRegistration.SNssaiForMapping {
+			for _, snssai := range param.SliceInfoRequestForRegistration.GetSNssaiForMapping() {
 				if util.CheckStandardSnssai(snssai) {
 					continue
 				}
@@ -300,22 +273,21 @@ func nsselectionForRegistration(param plugin.NsselectionQueryParameter,
 				targetMapping, found := util.FindMappingWithHomeSnssai(snssai, mappingOfSnssai)
 
 				if !found {
-					logger.Nsselection.Debugf("No mapping of Subscribed S-NSSAI %+v in PLMN %+v in NSSF configuration",
+					logger.Nsselection.Warnf("No mapping of Subscribed S-NSSAI %+v in PLMN %+v in NSSF configuration",
 						snssai,
 						*param.HomePlmnId)
 					continue
 				} else {
 					// Add mappings to Allowed NSSAI list
 					var allowedSnssaiElement models.AllowedSnssai
-					allowedSnssaiElement.AllowedSnssai = new(models.Snssai)
-					*allowedSnssaiElement.AllowedSnssai = *targetMapping.ServingSnssai
-					allowedSnssaiElement.MappedHomeSnssai = new(models.Snssai)
-					*allowedSnssaiElement.MappedHomeSnssai = snssai
+					allowedSnssaiElement.AllowedSnssai = targetMapping.GetServingSnssai()
+					snssaiCopy := snssai
+					allowedSnssaiElement.MappedHomeSnssai = &snssaiCopy
 
 					// Default Access Type is set to 3GPP Access if no TAI is provided
 					// TODO: Depend on operator implementation, it may also return S-NSSAIs in all valid Access Type if
 					//       UE's Access Type could not be identified
-					accessType := models.AccessType__3_GPP_ACCESS
+					accessType := models.ACCESSTYPE__3_GPP_ACCESS
 					if param.Tai != nil {
 						accessType = util.GetAccessTypeFromConfig(*param.Tai)
 					}
@@ -335,22 +307,21 @@ func nsselectionForRegistration(param plugin.NsselectionQueryParameter,
 	}
 
 	checkInvalidRequestedNssai := false
-	if len(param.SliceInfoRequestForRegistration.RequestedNssai) != 0 {
+	if len(param.SliceInfoRequestForRegistration.GetRequestedNssai()) != 0 {
 		// Requested NSSAI is provided
 		// Verify which S-NSSAI(s) in the Requested NSSAI are permitted based on comparing the Subscribed S-NSSAI(s)
 
 		if param.Tai != nil &&
-			!util.CheckSupportedNssaiInPlmn(param.SliceInfoRequestForRegistration.RequestedNssai, *param.Tai.PlmnId) {
+			!util.CheckSupportedNssaiInPlmn(param.SliceInfoRequestForRegistration.GetRequestedNssai(), param.Tai.GetPlmnId()) {
 			// Return ProblemDetails indicating S-NSSAI is not supported
 			// TODO: Based on TS 23.501 V15.2.0, if the Requested NSSAI includes an S-NSSAI that is not valid in the
 			//       Serving PLMN, the NSSF may derive the Configured NSSAI for Serving PLMN
-			*problemDetails = models.ProblemDetails{
-				Title:  util.UNSUPPORTED_RESOURCE,
-				Status: http.StatusForbidden,
-				Detail: "S-NSSAI in Requested NSSAI is not supported in PLMN",
-				Cause:  "SNSSAI_NOT_SUPPORTED",
-			}
-
+			*problemDetails = *utils.ProblemDetails(
+				util.UNSUPPORTED_RESOURCE,
+				http.StatusForbidden,
+				"S-NSSAI in Requested NSSAI is not supported in PLMN",
+			)
+			problemDetails.SetCause(utils.CauseSnssaiNotSupported)
 			status = http.StatusForbidden
 			return status
 		}
@@ -358,11 +329,12 @@ func nsselectionForRegistration(param plugin.NsselectionQueryParameter,
 		// Check if any Requested S-NSSAIs is present in Subscribed S-NSSAIs
 		checkIfRequestAllowed := false
 
-		for _, requestedSnssai := range param.SliceInfoRequestForRegistration.RequestedNssai {
+		for _, requestedSnssai := range param.SliceInfoRequestForRegistration.GetRequestedNssai() {
 			if param.Tai != nil && !util.CheckSupportedSnssaiInTa(requestedSnssai, *param.Tai) {
 				// Requested S-NSSAI does not supported in UE's current TA
 				// Add it to Rejected NSSAI in TA
-				authorizedNetworkSliceInfo.RejectedNssaiInTa = append(authorizedNetworkSliceInfo.RejectedNssaiInTa, requestedSnssai)
+				rejectedNssaiInTa := append(authorizedNetworkSliceInfo.GetRejectedNssaiInTa(), requestedSnssai)
+				authorizedNetworkSliceInfo.SetRejectedNssaiInTa(rejectedNssaiInTa)
 				continue
 			}
 
@@ -372,34 +344,34 @@ func nsselectionForRegistration(param plugin.NsselectionQueryParameter,
 				// Standard S-NSSAIs are supported to be commonly decided by all roaming partners
 				// Only non-standard S-NSSAIs are required to find mappings
 				targetMapping, found := util.FindMappingWithServingSnssai(requestedSnssai,
-					param.SliceInfoRequestForRegistration.MappingOfNssai)
+					param.SliceInfoRequestForRegistration.GetMappingOfNssai())
 
 				if !found {
 					// No mapping of Requested S-NSSAI to HPLMN S-NSSAI is provided by UE
 					// TODO: Search for local configuration if there is no provided mapping from UE, and update UE's
 					//       Configured NSSAI
 					checkInvalidRequestedNssai = true
-					authorizedNetworkSliceInfo.RejectedNssaiInPlmn = append(authorizedNetworkSliceInfo.RejectedNssaiInPlmn, requestedSnssai)
+					rejectedNssaiInPlmn := append(authorizedNetworkSliceInfo.GetRejectedNssaiInPlmn(), requestedSnssai)
+					authorizedNetworkSliceInfo.SetRejectedNssaiInPlmn(rejectedNssaiInPlmn)
 					continue
 				} else {
 					// TODO: Check if mappings of S-NSSAIs are correct
 					//       If not, update UE's Configured NSSAI
-					mappingOfRequestedSnssai = *targetMapping.HomeSnssai
+					mappingOfRequestedSnssai = targetMapping.GetHomeSnssai()
 				}
 			} else {
 				mappingOfRequestedSnssai = requestedSnssai
 			}
 
 			hitSubscription := false
-			for _, subscribedSnssai := range param.SliceInfoRequestForRegistration.SubscribedNssai {
-				if mappingOfRequestedSnssai == *subscribedSnssai.SubscribedSnssai {
+			for _, subscribedSnssai := range param.SliceInfoRequestForRegistration.GetSubscribedNssai() {
+				if factory.SnssaiToKey(mappingOfRequestedSnssai) == factory.SnssaiToKey(subscribedSnssai.GetSubscribedSnssai()) {
 					// Requested S-NSSAI matches one of Subscribed S-NSSAI
 					// Add it to Allowed NSSAI list
 					hitSubscription = true
 
 					var allowedSnssaiElement models.AllowedSnssai
-					allowedSnssaiElement.AllowedSnssai = new(models.Snssai)
-					*allowedSnssaiElement.AllowedSnssai = requestedSnssai
+					allowedSnssaiElement.AllowedSnssai = requestedSnssai
 					nsiInformationList := util.GetNsiInformationListFromConfig(requestedSnssai)
 					if nsiInformationList != nil {
 						// TODO: `NsiInformationList` should be slice in `AllowedSnssai` instead of pointer of slice
@@ -407,14 +379,14 @@ func nsselectionForRegistration(param plugin.NsselectionQueryParameter,
 							nsiInformationList...)
 					}
 					if param.HomePlmnId != nil && !util.CheckStandardSnssai(requestedSnssai) {
-						allowedSnssaiElement.MappedHomeSnssai = new(models.Snssai)
-						*allowedSnssaiElement.MappedHomeSnssai = *subscribedSnssai.SubscribedSnssai
+						mappedHomeSnssai := subscribedSnssai.GetSubscribedSnssai()
+						allowedSnssaiElement.MappedHomeSnssai = &mappedHomeSnssai
 					}
 
 					// Default Access Type is set to 3GPP Access if no TAI is provided
 					// TODO: Depend on operator implementation, it may also return S-NSSAIs in all valid Access Type if
 					//       UE's Access Type could not be identified
-					accessType := models.AccessType__3_GPP_ACCESS
+					accessType := models.ACCESSTYPE__3_GPP_ACCESS
 					if param.Tai != nil {
 						accessType = util.GetAccessTypeFromConfig(*param.Tai)
 					}
@@ -430,7 +402,8 @@ func nsselectionForRegistration(param plugin.NsselectionQueryParameter,
 				// Requested S-NSSAI does not match any Subscribed S-NSSAI
 				// Add it to Rejected NSSAI in PLMN
 				checkInvalidRequestedNssai = true
-				authorizedNetworkSliceInfo.RejectedNssaiInPlmn = append(authorizedNetworkSliceInfo.RejectedNssaiInPlmn, requestedSnssai)
+				rejectedNssaiInPlmn := append(authorizedNetworkSliceInfo.GetRejectedNssaiInPlmn(), requestedSnssai)
+				authorizedNetworkSliceInfo.SetRejectedNssaiInPlmn(rejectedNssaiInPlmn)
 			}
 		}
 
@@ -451,7 +424,7 @@ func nsselectionForRegistration(param plugin.NsselectionQueryParameter,
 		util.AddAmfInformation(*param.Tai, authorizedNetworkSliceInfo)
 	}
 
-	if param.SliceInfoRequestForRegistration.DefaultConfiguredSnssaiInd {
+	if param.SliceInfoRequestForRegistration.GetDefaultConfiguredSnssaiInd() {
 		// Default Configured NSSAI Indication is received from AMF
 		// Determine the Configured NSSAI based on the Default Configured NSSAI
 		useDefaultConfiguredNssai(param, authorizedNetworkSliceInfo)
@@ -464,20 +437,19 @@ func nsselectionForRegistration(param plugin.NsselectionQueryParameter,
 			setConfiguredNssai(param, authorizedNetworkSliceInfo)
 		}
 	}
-
 	// If the NSSF cannot determine any Allowed or Configured S-NSSAI, it must not return 200.
 	// Instead, it should return 403 Forbidden with SNSSAI_NOT_SUPPORTED.
 	if len(authorizedNetworkSliceInfo.AllowedNssaiList) == 0 && len(authorizedNetworkSliceInfo.ConfiguredNssai) == 0 {
 		logger.Nsselection.Warnf("No S-NSSAI allowed or configured for the UE. Returning 403 to avoid empty 200 OK.")
 
-		*problemDetails = models.ProblemDetails{
-			Title:  util.UNSUPPORTED_RESOURCE,
-			Status: http.StatusForbidden,
-			Detail: "No S-NSSAI found for the provided information",
-			Cause:  "SNSSAI_NOT_SUPPORTED",
-		}
-
-		return http.StatusForbidden
+		*problemDetails = *utils.ProblemDetails(
+			util.UNSUPPORTED_RESOURCE,
+			http.StatusForbidden,
+			"No S-NSSAI found for the provided information",
+		)
+		problemDetails.SetCause(utils.CauseSnssaiNotSupported)
+		status = http.StatusForbidden
+		return status
 	}
 
 	status = http.StatusOK

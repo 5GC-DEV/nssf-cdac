@@ -10,9 +10,7 @@
 package test
 
 import (
-	"flag"
-
-	"github.com/omec-project/nssf/plugin"
+	"github.com/omec-project/nssf/producer"
 )
 
 var (
@@ -25,8 +23,8 @@ type TestingUtil struct {
 }
 
 type TestingNsselection struct {
-	GenerateNonRoamingQueryParameter func() plugin.NsselectionQueryParameter
-	GenerateRoamingQueryParameter    func() plugin.NsselectionQueryParameter
+	GenerateNonRoamingQueryParameter func() producer.NsselectionQueryParameter
+	GenerateRoamingQueryParameter    func() producer.NsselectionQueryParameter
 	ConfigFile                       string
 }
 
@@ -38,9 +36,4 @@ type TestingNssaiavailability struct {
 	SubscriptionId string
 
 	NfNssaiAvailabilityUri string
-}
-
-func init() {
-	flag.StringVar(&ConfigFileFromArgs, "config-file", DefaultConfigFile, "Configuration file")
-	flag.Parse()
 }

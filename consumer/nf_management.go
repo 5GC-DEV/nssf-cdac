@@ -1,140 +1,86 @@
+// Copyright (C) 2026 Intel Corporation
+// SPDX-FileCopyrightText: 2025 Canonical Ltd
 // Copyright 2019 free5GC.org
-//
 // SPDX-License-Identifier: Apache-2.0
-//
-
-/*
- * NSSF Consumer
- *
- * Network Function Management
- */
 
 package consumer
 
 import (
 	"context"
-	"net/http"
-	"strings"
-	"time"
 
-	nssf_context "github.com/omec-project/nssf/context"
+	"github.com/5GC-DEV/openapi-cdac/v2"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/nrfclient"
+	nssfContext "github.com/omec-project/nssf/context"
 	"github.com/omec-project/nssf/logger"
-	"github.com/omec-project/openapi"
-	"github.com/omec-project/openapi/Nnrf_NFManagement"
-	"github.com/omec-project/openapi/models"
 )
 
-func BuildNFProfile(context *nssf_context.NSSFContext) (profile models.NfProfile, err error) {
-	profile.NfInstanceId = context.NfId
-	profile.NfType = models.NfType_NSSF
-	profile.NfStatus = models.NfStatus_REGISTERED
-	profile.PlmnList = &context.SupportedPlmnList
-	profile.Ipv4Addresses = []string{context.RegisterIPv4}
-	var services []models.NfService
-	for _, nfService := range context.NfService {
-		services = append(services, nfService)
+func newNrfClient(nrfUri string) *nrfclient.Client {
+	return nrfclient.New(nrfUri, nrfclient.WithLogger(logger.ConsumerLog))
+}
+
+func getNfProfile(currentNssfContext *nssfContext.NSSFContext, plmnConfig []models.PlmnId) (profile models.NFProfile, err error) {
+	if currentNssfContext == nil {
+		return profile, openapi.ReportError("nssf context has not been initialized. NF profile cannot be built")
+	}
+	profile.SetNfInstanceId(currentNssfContext.NfId)
+	profile.SetNfType(models.NFTYPE_NSSF)
+	profile.SetNfStatus(models.NFSTATUS_REGISTERED)
+	if len(plmnConfig) > 0 {
+		plmnCopy := make([]models.PlmnId, len(plmnConfig))
+		copy(plmnCopy, plmnConfig)
+		profile.SetPlmnList(plmnCopy)
+	}
+	profile.SetIpv4Addresses([]string{currentNssfContext.RegisterIPv4})
+	services := map[string]models.NFService{}
+	serviceList := []models.NFService{}
+	for _, nfService := range currentNssfContext.NfService {
+		services[nfService.GetServiceInstanceId()] = nfService
+		serviceList = append(serviceList, nfService)
 	}
 	if len(services) > 0 {
-		profile.NfServices = &services
+		profile.SetNfServices(serviceList)
+		profile.SetNfServiceList(services)
 	}
 	return profile, err
 }
 
-var SendRegisterNFInstance = func(nrfUri, nfInstanceId string, profile models.NfProfile) (
-	prof models.NfProfile, resourceNrfUri string, retrieveNfInstanceId string, err error,
-) {
-	configuration := Nnrf_NFManagement.NewConfiguration()
-	configuration.SetBasePath(nrfUri)
-	apiClient := Nnrf_NFManagement.NewAPIClient(configuration)
-	var waitTime time.Duration = 2
-
-	var res *http.Response
-	for {
-		prof, res, err = apiClient.NFInstanceIDDocumentApi.RegisterNFInstance(context.TODO(), nfInstanceId, profile)
-		if err != nil || res == nil {
-			logger.ConsumerLog.Errorf("NSSF register to NRF Error[%s]", err.Error())
-			time.Sleep(waitTime * time.Second)
-			continue
-		}
-		defer func() {
-			if resCloseErr := res.Body.Close(); resCloseErr != nil {
-				logger.ConsumerLog.Errorf("NFInstanceIDDocumentApi response body cannot close: %+v", resCloseErr)
-			}
-		}()
-		status := res.StatusCode
-		if status == http.StatusOK {
-			// NFUpdate
-			break
-		} else if status == http.StatusCreated {
-			// NFRegister
-			resourceUri := res.Header.Get("Location")
-			resourceNrfUri = resourceUri[:strings.Index(resourceUri, "/nnrf-nfm/")]
-			retrieveNfInstanceId = resourceUri[strings.LastIndex(resourceUri, "/")+1:]
-			break
-		} else {
-			logger.ConsumerLog.Errorln("NRF return wrong status code", status)
-		}
+// SendRegisterNFInstance and SendDeregisterNFInstance take the context of the registration service, which holds
+// its registration mutex while they run and cancels the context to end them when a new configuration arrives or
+// the NF terminates.
+var SendRegisterNFInstance = func(ctx context.Context, plmnConfig []models.PlmnId) (prof *models.NFProfile, resourceNrfUri string, err error) {
+	self := nssfContext.NSSF_Self()
+	nfProfile, err := getNfProfile(self, plmnConfig)
+	if err != nil {
+		return models.NewNFProfileWithDefaults(), "", err
 	}
-	return prof, resourceNrfUri, retrieveNfInstanceId, err
+	logger.ConsumerLog.Debugf("registering NF Instance using profile: %+v", nfProfile)
+
+	result, err := newNrfClient(self.NrfUri).Register(ctx, nfProfile)
+	if err != nil {
+		return models.NewNFProfileWithDefaults(), "", err
+	}
+	if result.Created {
+		logger.ConsumerLog.Debugln("NSSF NF profile registered to the NRF")
+		if result.NfInstanceID != "" {
+			self.NfId = result.NfInstanceID
+		}
+	} else {
+		logger.ConsumerLog.Debugln("NSSF NF profile updated with complete replacement")
+	}
+	return result.Profile, result.NrfURI, nil
 }
 
-var SendUpdateNFInstance = func(patchItem []models.PatchItem) (nfProfile models.NfProfile, problemDetails *models.ProblemDetails, err error) {
+var SendDeregisterNFInstance = func(ctx context.Context) error {
+	logger.ConsumerLog.Infoln("send Deregister NFInstance")
+
+	self := nssfContext.NSSF_Self()
+	return newNrfClient(self.NrfUri).Deregister(ctx, self.NfId)
+}
+
+var SendUpdateNFInstance = func(ctx context.Context, patchItem []models.PatchItem) (receivedNfProfile *models.NFProfile, problemDetails *models.ProblemDetails, err error) {
 	logger.ConsumerLog.Debugln("send Update NFInstance")
 
-	nssfSelf := nssf_context.NSSF_Self()
-	configuration := Nnrf_NFManagement.NewConfiguration()
-	configuration.SetBasePath(nssfSelf.NrfUri)
-	client := Nnrf_NFManagement.NewAPIClient(configuration)
-
-	var res *http.Response
-	nfProfile, res, err = client.NFInstanceIDDocumentApi.UpdateNFInstance(context.Background(), nssfSelf.NfId, patchItem)
-	if err == nil {
-		return
-	} else if res != nil {
-		defer func() {
-			if resCloseErr := res.Body.Close(); resCloseErr != nil {
-				logger.ConsumerLog.Errorf("UpdateNFInstance response cannot close: %+v", resCloseErr)
-			}
-		}()
-		if res.Status != err.Error() {
-			logger.ConsumerLog.Errorf("UpdateNFInstance received error response: %v", res.Status)
-			return
-		}
-		problem := err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails)
-		problemDetails = &problem
-	} else {
-		err = openapi.ReportError("server no response")
-	}
-	return
-}
-
-func SendDeregisterNFInstance() (*models.ProblemDetails, error) {
-	logger.AppLog.Infoln("send Deregister NFInstance")
-
-	nssfSelf := nssf_context.NSSF_Self()
-	// Set client and set url
-	configuration := Nnrf_NFManagement.NewConfiguration()
-	configuration.SetBasePath(nssfSelf.NrfUri)
-	client := Nnrf_NFManagement.NewAPIClient(configuration)
-
-	var res *http.Response
-	var err error
-
-	res, err = client.NFInstanceIDDocumentApi.DeregisterNFInstance(context.Background(), nssfSelf.NfId)
-	if err == nil {
-		return nil, err
-	} else if res != nil {
-		defer func() {
-			if resCloseErr := res.Body.Close(); resCloseErr != nil {
-				logger.ConsumerLog.Errorf("NFInstanceIDDocumentApi response body cannot close: %+v", resCloseErr)
-			}
-		}()
-		if res.Status != err.Error() {
-			return nil, err
-		}
-		problem := err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails)
-		return &problem, err
-	} else {
-		return nil, openapi.ReportError("server no response")
-	}
+	self := nssfContext.NSSF_Self()
+	return newNrfClient(self.NrfUri).Update(ctx, self.NfId, patchItem)
 }

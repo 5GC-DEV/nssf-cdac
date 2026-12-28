@@ -1,57 +1,57 @@
 // Copyright 2024 Canonical Ltd.
 //
 // SPDX-License-Identifier: Apache-2.0
-package consumer_test
+package consumer
 
 import (
 	"testing"
 
-	"github.com/omec-project/nssf/consumer"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	"github.com/omec-project/nssf/context"
-	"github.com/omec-project/openapi/models"
 )
 
-func TestBuildNFProfile_EmptyContext(t *testing.T) {
-	ctx := context.NSSFContext{NfId: "test-id"}
+const testNfId = "test-id"
 
-	profile, err := consumer.BuildNFProfile(&ctx)
+func TestBuildNFProfile_EmptyContext(t *testing.T) {
+	ctx := context.NSSFContext{NfId: testNfId}
+
+	profile, err := getNfProfile(&ctx, []models.PlmnId{})
 	if err != nil {
-		t.Errorf("Error building NFProfile: %v\n", err)
+		t.Errorf("Error building NFProfile: %v", err)
 	}
 
-	if profile.NfInstanceId != "test-id" ||
-		profile.NfType != models.NfType_NSSF ||
-		profile.NfStatus != models.NfStatus_REGISTERED ||
-		len(*profile.PlmnList) != 0 ||
-		profile.Ipv4Addresses[0] != ctx.RegisterIPv4 ||
-		profile.NfServices != nil {
-		t.Errorf("Unexpected NfProfile built: %v\n", profile)
+	if profile.GetNfInstanceId() != testNfId ||
+		profile.GetNfType() != models.NFTYPE_NSSF ||
+		profile.GetNfStatus() != models.NFSTATUS_REGISTERED ||
+		len(profile.GetPlmnList()) != 0 ||
+		profile.GetIpv4Addresses()[0] != ctx.RegisterIPv4 ||
+		profile.GetNfServices() != nil {
+		t.Errorf("Unexpected NfProfile built: %v", profile)
 	}
 }
 
 func TestBuildNFProfile_InitializedContext(t *testing.T) {
 	ctx := context.NSSFContext{
-		NfId:              "test-id",
-		SupportedPlmnList: []models.PlmnId{{Mcc: "200", Mnc: "99"}},
-		RegisterIPv4:      "127.0.0.42",
-		NfService: map[models.ServiceName]models.NfService{models.ServiceName_NNSSF_NSSELECTION: {
+		NfId:         testNfId,
+		RegisterIPv4: "127.0.0.42",
+		NfService: map[models.ServiceName]models.NFService{models.SERVICENAME_NNSSF_NSSELECTION: {
 			ServiceInstanceId: "instance-id",
 			ServiceName:       "service-name",
 		}},
 	}
 
-	profile, err := consumer.BuildNFProfile(&ctx)
+	profile, err := getNfProfile(&ctx, []models.PlmnId{{Mcc: "200", Mnc: "99"}})
 	if err != nil {
-		t.Errorf("Error building NFProfile: %v\n", err)
+		t.Errorf("Error building NFProfile: %v", err)
 	}
 
-	if profile.NfInstanceId != "test-id" ||
-		profile.NfType != models.NfType_NSSF ||
-		profile.NfStatus != models.NfStatus_REGISTERED ||
-		(*profile.PlmnList)[0].Mcc != "200" ||
-		(*profile.PlmnList)[0].Mnc != "99" ||
-		profile.Ipv4Addresses[0] != ctx.RegisterIPv4 ||
-		(*profile.NfServices)[0].ServiceName != "service-name" {
-		t.Errorf("Unexpected NfProfile built: %v\n", profile)
+	if profile.GetNfInstanceId() != testNfId ||
+		profile.GetNfType() != models.NFTYPE_NSSF ||
+		profile.GetNfStatus() != models.NFSTATUS_REGISTERED ||
+		profile.GetPlmnList()[0].GetMcc() != "200" ||
+		profile.GetPlmnList()[0].GetMnc() != "99" ||
+		profile.GetIpv4Addresses()[0] != ctx.RegisterIPv4 ||
+		profile.GetNfServices()[0].GetServiceName() != "service-name" {
+		t.Errorf("Unexpected NfProfile built: %v", profile)
 	}
 }

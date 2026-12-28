@@ -19,12 +19,12 @@ import (
 	"reflect"
 	"strconv"
 
-	jsonpatch "github.com/evanphx/json-patch"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/utils"
+	jsonpatch "github.com/evanphx/json-patch/v5"
 	"github.com/omec-project/nssf/factory"
 	"github.com/omec-project/nssf/logger"
-	"github.com/omec-project/nssf/plugin"
 	"github.com/omec-project/nssf/util"
-	"github.com/omec-project/openapi/models"
 )
 
 // finds any key named "sst" with a string value, and converts it to an integer.
@@ -57,7 +57,8 @@ func convertSstStrToInt(data interface{}) {
 
 // NSSAIAvailability DELETE method
 func NSSAIAvailabilityDeleteProcedure(nfId string) *models.ProblemDetails {
-	var problemDetails *models.ProblemDetails
+	factory.ConfigLock.Lock()
+	defer factory.ConfigLock.Unlock()
 	for i, amfConfig := range factory.NssfConfig.Configuration.AmfList {
 		if amfConfig.NfId == nfId {
 			factory.NssfConfig.Configuration.AmfList = append(
@@ -67,134 +68,126 @@ func NSSAIAvailabilityDeleteProcedure(nfId string) *models.ProblemDetails {
 		}
 	}
 
-	problemDetails = &models.ProblemDetails{
-		Title:  util.UNSUPPORTED_RESOURCE,
-		Status: http.StatusNotFound,
-		Detail: fmt.Sprintf("AMF ID '%s' does not exist", nfId),
-	}
+	problemDetails := utils.ProblemDetails(
+		util.UNSUPPORTED_RESOURCE,
+		http.StatusNotFound,
+		fmt.Sprintf("AMF ID '%s' does not exist", nfId),
+	)
 	return problemDetails
 }
 
 // NSSAIAvailability PATCH method
-func NSSAIAvailabilityPatchProcedure(nssaiAvailabilityUpdateInfo plugin.PatchDocument, nfId string) (
+func NSSAIAvailabilityPatchProcedure(nssaiAvailabilityUpdateInfo []models.PatchItem, nfId string) (
 	*models.AuthorizedNssaiAvailabilityInfo, *models.ProblemDetails,
 ) {
-	var (
-		response       = &models.AuthorizedNssaiAvailabilityInfo{}
-		problemDetails *models.ProblemDetails
-	)
-
-	var amfIdx int
-	var original []byte
-	hitAmf := false
-	factory.ConfigLock.RLock()
-	for amfIdx, amfConfig := range factory.NssfConfig.Configuration.AmfList {
-		if amfConfig.NfId == nfId {
-			// Since json-patch package does not have idea of optional field of datatype,
-			// provide with null or empty value instead of omitting the field
-			temp := factory.NssfConfig.Configuration.AmfList[amfIdx].SupportedNssaiAvailabilityData
-			const dummyString string = "DUMMY"
-			for i := range temp {
-				for j := range temp[i].SupportedSnssaiList {
-					if temp[i].SupportedSnssaiList[j].Sd == "" {
-						temp[i].SupportedSnssaiList[j].Sd = dummyString
-					}
-				}
-			}
-			var err error
-			original, err = json.Marshal(temp)
-			if err != nil {
-				logger.Nssaiavailability.Errorf("Marshal error in NSSAIAvailabilityPatchProcedure: %+v", err)
-			}
-			original = bytes.ReplaceAll(original, []byte(dummyString), []byte(""))
-
-			// original, _ = json.Marshal(factory.NssfConfig.Configuration.AmfList[amfIdx].SupportedNssaiAvailabilityData)
-
-			hitAmf = true
-			break
-		}
-	}
-	factory.ConfigLock.RUnlock()
-	if !hitAmf {
-		problemDetails = &models.ProblemDetails{
-			Title:  util.UNSUPPORTED_RESOURCE,
-			Status: http.StatusNotFound,
-			Detail: fmt.Sprintf("AMF ID '%s' does not exist", nfId),
-		}
-		return nil, problemDetails
-	}
-
-	// TODO: Check if returned HTTP status codes or problem details are proper when errors occur
+	response := models.NewAuthorizedNssaiAvailabilityInfoWithDefaults()
 
 	// Provide JSON string with null or empty value in `Value` of `PatchItem`
 	for i, patchItem := range nssaiAvailabilityUpdateInfo {
 		if reflect.ValueOf(patchItem.Value).Kind() == reflect.Map {
-			_, exist := patchItem.Value.(map[string]interface{})["sst"]
-			_, notExist := patchItem.Value.(map[string]interface{})["sd"]
+			valueMap, ok := patchItem.Value.(map[string]any)
+			if !ok {
+				continue
+			}
+			_, exist := valueMap["sst"]
+			_, notExist := valueMap["sd"]
 			if exist && !notExist {
-				nssaiAvailabilityUpdateInfo[i].Value.(map[string]interface{})["sd"] = ""
+				nssaiAvailabilityUpdateInfo[i].Value.(map[string]any)["sd"] = ""
 			}
 		}
 	}
 	patchJSON, err := json.Marshal(nssaiAvailabilityUpdateInfo)
 	if err != nil {
 		logger.Nssaiavailability.Errorf("marshal error in NSSAIAvailabilityPatchProcedure: %+v", err)
+		return nil, utils.ProblemDetailsSystemFailure(err.Error())
 	}
 
 	patch, err := jsonpatch.DecodePatch(patchJSON)
 	if err != nil {
-		problemDetails = &models.ProblemDetails{
-			Title:  util.MALFORMED_REQUEST,
-			Status: http.StatusBadRequest,
-			Detail: err.Error(),
-		}
+		problemDetails := utils.ProblemDetailsMalformedRequestSyntax(err.Error())
 		return nil, problemDetails
 	}
 
-	modified, err := patch.Apply(original)
-	if err != nil {
-		problemDetails = &models.ProblemDetails{
-			Title:  util.INVALID_REQUEST,
-			Status: http.StatusConflict,
-			Detail: err.Error(),
-		}
-		return nil, problemDetails
-	}
+	// Lookup, patch and write-back happen under a single write lock so that the AMF
+	// index cannot become stale and a failed patch leaves the configuration untouched.
+	problemDetails := func() *models.ProblemDetails {
+		factory.ConfigLock.Lock()
+		defer factory.ConfigLock.Unlock()
 
-	var genericData []interface{}
-	if err = json.Unmarshal(modified, &genericData); err != nil {
-		// If unmarshal fails here, the JSON is truly malformed.
-		problemDetails = &models.ProblemDetails{
-			Title:  util.MALFORMED_REQUEST,
-			Status: http.StatusBadRequest,
-			Detail: "Failed to parse patched data: " + err.Error(),
+		amfIdx := -1
+		for i := range factory.NssfConfig.Configuration.AmfList {
+			if factory.NssfConfig.Configuration.AmfList[i].NfId == nfId {
+				amfIdx = i
+				break
+			}
 		}
-		return nil, problemDetails
-	}
-
-	// Recursively find and fix "sst" fields
-	convertSstStrToInt(genericData)
-
-	// Marshal the fixed data back into the 'modified' variable
-	modified, err = json.Marshal(genericData)
-	if err != nil {
-		problemDetails = &models.ProblemDetails{
-			Title:  http.StatusText(http.StatusInternalServerError),
-			Status: http.StatusInternalServerError,
-			Detail: "Failed to re-marshal sanitized data: " + err.Error(),
+		if amfIdx < 0 {
+			return utils.ProblemDetails(
+				util.UNSUPPORTED_RESOURCE,
+				http.StatusNotFound,
+				fmt.Sprintf("AMF ID '%s' does not exist", nfId),
+			)
 		}
-		return nil, problemDetails
-	}
 
-	factory.ConfigLock.Lock()
-	err = json.Unmarshal(modified, &factory.NssfConfig.Configuration.AmfList[amfIdx].SupportedNssaiAvailabilityData)
-	factory.ConfigLock.Unlock()
-	if err != nil {
-		problemDetails = &models.ProblemDetails{
-			Title:  util.INVALID_REQUEST,
-			Status: http.StatusBadRequest,
-			Detail: err.Error(),
+		// Since json-patch package does not have idea of optional field of datatype,
+		// provide with null or empty value instead of omitting the field
+		var (
+			temp                           []models.SupportedNssaiAvailabilityData
+			configData, original, modified []byte
+		)
+		configData, err = json.Marshal(factory.NssfConfig.Configuration.AmfList[amfIdx].SupportedNssaiAvailabilityData)
+		if err != nil {
+			logger.Nssaiavailability.Errorf("marshal error in NSSAIAvailabilityPatchProcedure: %+v", err)
+			return utils.ProblemDetailsSystemFailure(err.Error())
 		}
+		if err = json.Unmarshal(configData, &temp); err != nil {
+			logger.Nssaiavailability.Errorf("unmarshal error in NSSAIAvailabilityPatchProcedure: %+v", err)
+			return utils.ProblemDetailsSystemFailure(err.Error())
+		}
+		const dummyString string = "DUMMY"
+		for i := range temp {
+			for j := range temp[i].SupportedSnssaiList {
+				if temp[i].SupportedSnssaiList[j].GetSd() == "" {
+					temp[i].SupportedSnssaiList[j].SetSd(dummyString)
+				}
+			}
+		}
+		original, err = json.Marshal(temp)
+		if err != nil {
+			logger.Nssaiavailability.Errorf("marshal error in NSSAIAvailabilityPatchProcedure: %+v", err)
+			return utils.ProblemDetailsSystemFailure(err.Error())
+		}
+		original = bytes.ReplaceAll(original, []byte(dummyString), []byte(""))
+
+		// TODO: Check if returned HTTP status codes or problem details are proper when errors occur
+		modified, err = patch.Apply(original)
+		if err != nil {
+			return utils.ProblemDetails(util.INVALID_REQUEST, http.StatusConflict, err.Error())
+		}
+
+		var genericData []interface{}
+		if err = json.Unmarshal(modified, &genericData); err != nil {
+			return utils.ProblemDetails(util.MALFORMED_REQUEST, http.StatusBadRequest, "Failed to parse patched data: "+err.Error())
+		}
+
+		// Recursively find and fix "sst" fields
+		convertSstStrToInt(genericData)
+
+		// Marshal the fixed data back into the 'modified' variable
+		modified, err = json.Marshal(genericData)
+		if err != nil {
+			return utils.ProblemDetails(http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError, "Failed to re-marshal sanitized data: "+err.Error())
+		}
+
+		// Decode into a fresh value and commit only on success
+		var updated []models.SupportedNssaiAvailabilityData
+		if err = json.Unmarshal(modified, &updated); err != nil {
+			return utils.ProblemDetails(util.INVALID_REQUEST, http.StatusBadRequest, err.Error())
+		}
+		factory.NssfConfig.Configuration.AmfList[amfIdx].SupportedNssaiAvailabilityData = updated
+		return nil
+	}()
+	if problemDetails != nil {
 		return nil, problemDetails
 	}
 
@@ -213,19 +206,16 @@ func NSSAIAvailabilityPatchProcedure(nssaiAvailabilityUpdateInfo plugin.PatchDoc
 func NSSAIAvailabilityPutProcedure(nssaiAvailabilityInfo models.NssaiAvailabilityInfo, nfId string) (
 	*models.AuthorizedNssaiAvailabilityInfo, *models.ProblemDetails,
 ) {
-	var (
-		response       = &models.AuthorizedNssaiAvailabilityInfo{}
-		problemDetails *models.ProblemDetails
-	)
+	response := models.NewAuthorizedNssaiAvailabilityInfoWithDefaults()
 
 	for _, s := range nssaiAvailabilityInfo.SupportedNssaiAvailabilityData {
-		if !util.CheckSupportedNssaiInPlmn(s.SupportedSnssaiList, *s.Tai.PlmnId) {
-			problemDetails = &models.ProblemDetails{
-				Title:  util.UNSUPPORTED_RESOURCE,
-				Status: http.StatusForbidden,
-				Detail: "S-NSSAI in Requested NSSAI is not supported in PLMN",
-				Cause:  "SNSSAI_NOT_SUPPORTED",
-			}
+		if !util.CheckSupportedNssaiInPlmn(s.SupportedSnssaiList, s.Tai.PlmnId) {
+			problemDetails := utils.ProblemDetails(
+				util.UNSUPPORTED_RESOURCE,
+				http.StatusForbidden,
+				"S-NSSAI in Requested NSSAI is not supported in PLMN",
+			)
+			problemDetails.SetCause(utils.CauseSnssaiNotSupported)
 			return nil, problemDetails
 		}
 	}
@@ -262,7 +252,7 @@ func NSSAIAvailabilityPutProcedure(nssaiAvailabilityInfo models.NssaiAvailabilit
 
 	// Return authorized NSSAI availability information of updated TAI only
 	for _, s := range nssaiAvailabilityInfo.SupportedNssaiAvailabilityData {
-		authorizedNssaiAvailabilityData, err := util.AuthorizeOfAmfTaFromConfig(nfId, *s.Tai)
+		authorizedNssaiAvailabilityData, err := util.AuthorizeOfAmfTaFromConfig(nfId, s.Tai)
 		if err == nil {
 			response.AuthorizedNssaiAvailabilityData = append(response.AuthorizedNssaiAvailabilityData, authorizedNssaiAvailabilityData)
 		} else {
@@ -270,5 +260,5 @@ func NSSAIAvailabilityPutProcedure(nssaiAvailabilityInfo models.NssaiAvailabilit
 		}
 	}
 
-	return response, problemDetails
+	return response, nil
 }

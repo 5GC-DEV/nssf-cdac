@@ -16,71 +16,64 @@ import (
 	"math"
 	"net/http"
 	"strconv"
-	"time"
 
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/utils"
 	"github.com/omec-project/nssf/factory"
 	"github.com/omec-project/nssf/logger"
 	"github.com/omec-project/nssf/util"
-	"github.com/omec-project/openapi/models"
 )
 
 // Get available subscription ID from configuration
-// In this implementation, string converted from 32-bit integer is used as subscription ID
-func getUnusedSubscriptionID() (string, error) {
-	var idx uint32 = 1
-	factory.ConfigLock.RLock()
-	defer factory.ConfigLock.RUnlock()
+// In this implementation, string converted from 32-bit integer is used as subscription ID.
+// The smallest unused positive ID is returned; the order of stored subscriptions is irrelevant.
+func getUnusedSubscriptionIDLocked() (string, error) {
+	used := make(map[uint32]struct{}, len(factory.NssfConfig.Subscriptions))
 	for _, subscription := range factory.NssfConfig.Subscriptions {
-		tempID, err := strconv.Atoi(subscription.SubscriptionId)
+		tempID, err := strconv.ParseUint(subscription.SubscriptionId, 10, 32)
 		if err != nil {
-			return "", err
+			// Not an ID this allocator could have produced; it cannot collide
+			continue
 		}
-		if uint32(tempID) == idx {
-			if idx == math.MaxUint32 {
-				return "", fmt.Errorf("no available subscription ID")
-			}
-			idx = idx + 1
-		} else {
-			break
+		used[uint32(tempID)] = struct{}{}
+	}
+	// Wider counter so that math.MaxUint32 itself is scanned without overflow
+	for idx := uint64(1); idx <= math.MaxUint32; idx++ {
+		if _, taken := used[uint32(idx)]; !taken {
+			return strconv.FormatUint(idx, 10), nil
 		}
 	}
-	return strconv.Itoa(int(idx)), nil
+	return "", fmt.Errorf("no available subscription ID")
 }
 
 // NSSAIAvailability subscription POST method
 func NSSAIAvailabilityPostProcedure(createData models.NssfEventSubscriptionCreateData) (
 	*models.NssfEventSubscriptionCreatedData, *models.ProblemDetails,
 ) {
-	var (
-		response       = &models.NssfEventSubscriptionCreatedData{}
-		problemDetails *models.ProblemDetails
-	)
+	response := models.NewNssfEventSubscriptionCreatedDataWithDefaults()
 
 	var subscription factory.Subscription
-	tempID, err := getUnusedSubscriptionID()
+	factory.ConfigLock.Lock()
+	defer factory.ConfigLock.Unlock()
+
+	tempID, err := getUnusedSubscriptionIDLocked()
 	if err != nil {
 		logger.Nssaiavailability.Warnln(err.Error())
-
-		problemDetails = &models.ProblemDetails{
-			Title:  util.UNSUPPORTED_RESOURCE,
-			Status: http.StatusNotFound,
-			Detail: err.Error(),
-		}
+		problemDetails := utils.ProblemDetails(util.UNSUPPORTED_RESOURCE, http.StatusNotFound, err.Error())
 		return nil, problemDetails
 	}
 
 	subscription.SubscriptionId = tempID
-	subscription.SubscriptionData = new(models.NssfEventSubscriptionCreateData)
-	*subscription.SubscriptionData = createData
+	subscription.SubscriptionData = &createData
 
 	factory.NssfConfig.Subscriptions = append(factory.NssfConfig.Subscriptions, subscription)
 
-	response.SubscriptionId = subscription.SubscriptionId
-	if !subscription.SubscriptionData.Expiry.IsZero() {
-		response.Expiry = new(time.Time)
-		*response.Expiry = *subscription.SubscriptionData.Expiry
+	response.SetSubscriptionId(subscription.SubscriptionId)
+	timeExpiry := subscription.SubscriptionData.GetExpiry()
+	if !timeExpiry.IsZero() {
+		response.SetExpiry(timeExpiry)
 	}
-	response.AuthorizedNssaiAvailabilityData = util.AuthorizeOfTaListFromConfig(subscription.SubscriptionData.TaiList)
+	response.SetAuthorizedNssaiAvailabilityData(util.AuthorizeOfTaListFromConfig(subscription.SubscriptionData.GetTaiList()))
 
 	return response, nil
 }
@@ -94,16 +87,15 @@ func NSSAIAvailabilityUnsubscribeProcedure(subscriptionId string) *models.Proble
 		if subscription.SubscriptionId == subscriptionId {
 			factory.NssfConfig.Subscriptions = append(factory.NssfConfig.Subscriptions[:i],
 				factory.NssfConfig.Subscriptions[i+1:]...)
-
 			return nil
 		}
 	}
 
 	// No specific subscription ID exists
-	problemDetails = &models.ProblemDetails{
-		Title:  util.UNSUPPORTED_RESOURCE,
-		Status: http.StatusNotFound,
-		Detail: fmt.Sprintf("Subscription ID '%s' is not available", subscriptionId),
-	}
+	problemDetails = utils.ProblemDetails(
+		util.UNSUPPORTED_RESOURCE,
+		http.StatusNotFound,
+		fmt.Sprintf("Subscription ID '%s' is not available", subscriptionId),
+	)
 	return problemDetails
 }
